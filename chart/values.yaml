@@ -43,6 +43,21 @@ sync:
         enabled: false
         # HostSchedulers is a list of schedulers that are deployed on the host cluster.
         hostSchedulers: []
+      # ResourceScaler configures optional host-side scaling of container CPU and memory requests when syncing pods to the host cluster.
+      resourceScaler:
+        # Enabled specifies if scaling container CPU and memory requests on synced host pods is enabled.
+        enabled: false
+        # CPURequestRatio is the multiplier applied to container CPU requests (in the range 0 to 1 inclusive). A value of 0 or 1 disables CPU request scaling.
+        cpuRequestRatio: 1
+        # MemoryRequestRatio is the multiplier applied to container memory requests (in the range 0 to 1 inclusive). A value of 0 or 1 disables memory request scaling.
+        memoryRequestRatio: 1
+        # MinCPU is the minimum floor for scaled CPU requests (Kubernetes quantity, e.g. "50m"). Original requests below this floor are preserved and never scaled up.
+        minCpu: "50m"
+        # MinMemory is the minimum floor for scaled memory requests (Kubernetes quantity, e.g. "128Mi"). Original requests below this floor are preserved and never scaled up.
+        minMemory: "128Mi"
+        # ExcludeNamespaces lists virtual namespaces whose pods are excluded from request scaling.
+        excludeNamespaces:
+          - kube-system
       # UseSecretsForSATokens will use secrets to save the generated service account tokens by virtual cluster instead of using a
       # pod annotation.
       useSecretsForSATokens: false

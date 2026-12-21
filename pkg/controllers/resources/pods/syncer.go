@@ -435,7 +435,27 @@ func (s *podSyncer) resizeHostPodContainerResourcesInPlace(ctx *synccontext.Sync
 		return nil
 	}
 
-	resizePatch, err := buildHostPodContainersResourcesResizePatch(event.Virtual, event.Host)
+	hostWasScaled := event.Host.Annotations != nil && event.Host.Annotations[translatepods.ResourceScalerAppliedAnnotation] != ""
+	scalerEnabled := ctx.Config.Sync.ToHost.Pods.ResourceScaler.Enabled
+	if hostWasScaled && !scalerEnabled && event.VirtualOld == nil {
+		// Scaler was disabled after this host pod was created; without VirtualOld we cannot tell
+		// if the virtual container resources changed, so skip to avoid unintended /resize on startup.
+		return nil
+	}
+
+	var scaleFn func(corev1.ResourceRequirements) corev1.ResourceRequirements
+	if s.podTranslator != nil &&
+		scalerEnabled &&
+		hostWasScaled &&
+		event.Host.Status.QOSClass != corev1.PodQOSGuaranteed {
+		scaleFn = func(res corev1.ResourceRequirements) corev1.ResourceRequirements {
+			return s.podTranslator.ScaleContainerResourcesForPod(event.Virtual, res)
+		}
+	}
+
+	scalerInvolved := scalerEnabled || hostWasScaled
+
+	resizePatch, err := buildHostPodContainersResourcesResizePatch(event.VirtualOld, event.Virtual, event.Host, scaleFn, scalerInvolved)
 	if err != nil {
 		return err
 	}
@@ -500,10 +520,17 @@ type resizeContainer struct {
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
 }
 
-func buildHostPodContainersResourcesResizePatch(vPod, pPod *corev1.Pod) ([]byte, error) {
+func buildHostPodContainersResourcesResizePatch(vPodOld, vPod, pPod *corev1.Pod, scaleFn func(corev1.ResourceRequirements) corev1.ResourceRequirements, scalerInvolved bool) ([]byte, error) {
 	hostContainers := map[string]corev1.Container{}
 	for _, c := range pPod.Spec.Containers {
 		hostContainers[c.Name] = c
+	}
+
+	oldVirtualContainers := map[string]corev1.Container{}
+	if vPodOld != nil {
+		for _, c := range vPodOld.Spec.Containers {
+			oldVirtualContainers[c.Name] = c
+		}
 	}
 
 	var patchContainers []resizeContainer
@@ -512,12 +539,25 @@ func buildHostPodContainersResourcesResizePatch(vPod, pPod *corev1.Pod) ([]byte,
 		if !ok {
 			continue
 		}
-		if equality.Semantic.DeepEqual(p.Resources, v.Resources) {
+		// When resource scaling is enabled or was applied to the host pod, never trigger an
+		// in-place /resize solely due to scaler config/annotation changes if the virtual
+		// container's own Resources did not change (avoids immutable QoSClass 422 loops and
+		// unintended resizes of running pods).
+		if scalerInvolved && vPodOld != nil {
+			if vOld, exists := oldVirtualContainers[v.Name]; exists && equality.Semantic.DeepEqual(vOld.Resources, v.Resources) {
+				continue
+			}
+		}
+		desired := v.Resources
+		if scaleFn != nil {
+			desired = scaleFn(v.Resources)
+		}
+		if equality.Semantic.DeepEqual(p.Resources, desired) {
 			continue
 		}
 		patchContainers = append(patchContainers, resizeContainer{
 			Name:      v.Name,
-			Resources: v.Resources,
+			Resources: desired,
 		})
 	}
 

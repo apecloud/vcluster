@@ -24,6 +24,14 @@ sync:
       hybridScheduling:
         enabled: false
         hostSchedulers: []
+      resourceScaler:
+        enabled: false
+        cpuRequestRatio: 1
+        memoryRequestRatio: 1
+        minCpu: "50m"
+        minMemory: "128Mi"
+        excludeNamespaces:
+          - kube-system
       useSecretsForSATokens: false
       runtimeClassName: ""
       priorityClassName: ""

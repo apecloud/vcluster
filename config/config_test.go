@@ -7,6 +7,7 @@ import (
 
 	"gotest.tools/assert"
 	"gotest.tools/assert/cmp"
+	yamlv3 "gopkg.in/yaml.v3"
 	"sigs.k8s.io/yaml"
 )
 
@@ -488,4 +489,141 @@ func TestImage_String(t *testing.T) {
 			assert.Check(t, cmp.DeepEqual(tt.image, image))
 		})
 	}
+}
+
+func TestScaleRatio_Unmarshal(t *testing.T) {
+	tests := []struct {
+		name      string
+		yamlInput string
+		wantCPU   ScaleRatio
+		wantMem   ScaleRatio
+		wantErr   bool
+	}{
+		{
+			name: "numeric ratios",
+			yamlInput: `
+sync:
+  toHost:
+    pods:
+      resourceScaler:
+        enabled: true
+        cpuRequestRatio: 0.2
+        memoryRequestRatio: 0.4
+`,
+			wantCPU: 0.2,
+			wantMem: 0.4,
+		},
+		{
+			name: "string ratios from helm --set",
+			yamlInput: `
+sync:
+  toHost:
+    pods:
+      resourceScaler:
+        enabled: true
+        cpuRequestRatio: "0.2"
+        memoryRequestRatio: "0.4"
+`,
+			wantCPU: 0.2,
+			wantMem: 0.4,
+		},
+		{
+			name: "null and empty string ratios",
+			yamlInput: `
+sync:
+  toHost:
+    pods:
+      resourceScaler:
+        enabled: true
+        cpuRequestRatio: null
+        memoryRequestRatio: ""
+`,
+			wantCPU: 0,
+			wantMem: 0,
+		},
+		{
+			name: "invalid ratio string",
+			yamlInput: `
+sync:
+  toHost:
+    pods:
+      resourceScaler:
+        enabled: true
+        cpuRequestRatio: "abc"
+`,
+			wantErr: true,
+		},
+		{
+			name: "invalid NaN ratio string",
+			yamlInput: `
+sync:
+  toHost:
+    pods:
+      resourceScaler:
+        enabled: true
+        cpuRequestRatio: "NaN"
+`,
+			wantErr: true,
+		},
+		{
+			name: "invalid Inf ratio string",
+			yamlInput: `
+sync:
+  toHost:
+    pods:
+      resourceScaler:
+        enabled: true
+        memoryRequestRatio: "Inf"
+`,
+			wantErr: true,
+		},
+		{
+			name: "invalid bool ratio",
+			yamlInput: `
+sync:
+  toHost:
+    pods:
+      resourceScaler:
+        enabled: true
+        cpuRequestRatio: true
+`,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{}
+			err := cfg.UnmarshalYAMLStrict([]byte(tt.yamlInput))
+			if tt.wantErr {
+				assert.Assert(t, err != nil)
+				return
+			}
+			assert.NilError(t, err)
+			assert.Equal(t, cfg.Sync.ToHost.Pods.ResourceScaler.CPURequestRatio, tt.wantCPU)
+			assert.Equal(t, cfg.Sync.ToHost.Pods.ResourceScaler.MemoryRequestRatio, tt.wantMem)
+		})
+	}
+
+	t.Run("yamlv3 direct unmarshal and config.Diff round-trip", func(t *testing.T) {
+		var r ScaleRatio
+		assert.NilError(t, yamlv3.Unmarshal([]byte("\"0.2\"\n"), &r))
+		assert.Equal(t, r, ScaleRatio(0.2))
+		assert.NilError(t, yamlv3.Unmarshal([]byte("0.4\n"), &r))
+		assert.Equal(t, r, ScaleRatio(0.4))
+		assert.NilError(t, yamlv3.Unmarshal([]byte("\"\"\n"), &r))
+		assert.Equal(t, r, ScaleRatio(0))
+		assert.Assert(t, yamlv3.Unmarshal([]byte("\"NaN\"\n"), &r) != nil)
+
+		defaultCfg, err := NewDefaultConfig()
+		assert.NilError(t, err)
+		targetCfg, err := NewDefaultConfig()
+		assert.NilError(t, err)
+		targetCfg.Sync.ToHost.Pods.ResourceScaler.Enabled = true
+		targetCfg.Sync.ToHost.Pods.ResourceScaler.CPURequestRatio = 0.2
+
+		diffYAML, err := Diff(defaultCfg, targetCfg)
+		assert.NilError(t, err)
+		assert.Assert(t, strings.Contains(diffYAML, "cpuRequestRatio: 0.2"))
+	})
 }

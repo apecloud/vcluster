@@ -2366,3 +2366,71 @@ func TestValidateAutoUpgradeSecurityContext(t *testing.T) {
 		})
 	}
 }
+
+func TestValidatePodResourceScaler(t *testing.T) {
+	testCases := []struct {
+		name      string
+		scaler    config.SyncPodResourceScaler
+		wantError bool
+	}{
+		{
+			name:   "Valid: default zero value",
+			scaler: config.SyncPodResourceScaler{},
+		},
+		{
+			name: "Valid: typical CT ratios and floors",
+			scaler: config.SyncPodResourceScaler{
+				Enabled:            true,
+				CPURequestRatio:    0.2,
+				MemoryRequestRatio: 0.4,
+				MinCPU:             "50m",
+				MinMemory:          "128Mi",
+				ExcludeNamespaces:  []string{"kube-system"},
+			},
+		},
+		{
+			name: "Invalid: cpuRequestRatio > 1",
+			scaler: config.SyncPodResourceScaler{
+				Enabled:         true,
+				CPURequestRatio: 1.2,
+			},
+			wantError: true,
+		},
+		{
+			name: "Invalid: negative memoryRequestRatio",
+			scaler: config.SyncPodResourceScaler{
+				Enabled:            true,
+				MemoryRequestRatio: -0.1,
+			},
+			wantError: true,
+		},
+		{
+			name: "Invalid: bad minCpu quantity",
+			scaler: config.SyncPodResourceScaler{
+				Enabled: true,
+				MinCPU:  "not-a-qty",
+			},
+			wantError: true,
+		},
+		{
+			name: "Invalid: negative minMemory",
+			scaler: config.SyncPodResourceScaler{
+				Enabled:   true,
+				MinMemory: "-128Mi",
+			},
+			wantError: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validatePodResourceScaler(tc.scaler)
+			if tc.wantError && err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !tc.wantError && err != nil {
+				t.Fatalf("expected no error, got %v", err)
+			}
+		})
+	}
+}
