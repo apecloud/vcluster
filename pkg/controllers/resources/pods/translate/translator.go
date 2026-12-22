@@ -59,6 +59,7 @@ type Translator interface {
 	Translate(ctx *synccontext.SyncContext, vPod *corev1.Pod, services []*corev1.Service, dnsIP string, kubeIP string) (*corev1.Pod, error)
 	Diff(ctx *synccontext.SyncContext, event *synccontext.SyncEvent[*corev1.Pod]) error
 	TranslateContainerEnv(ctx *synccontext.SyncContext, envVar []corev1.EnvVar, envFrom []corev1.EnvFromSource, vPod *corev1.Pod, serviceEnvMap map[string]string) ([]corev1.EnvVar, []corev1.EnvFromSource, error)
+	ScaleContainerResourcesForPod(vPod *corev1.Pod, resources corev1.ResourceRequirements) corev1.ResourceRequirements
 }
 
 func NewTranslator(ctx *synccontext.RegisterContext, eventRecorder events.EventRecorder) (Translator, error) {
@@ -106,6 +107,12 @@ func NewTranslator(ctx *synccontext.RegisterContext, eventRecorder events.EventR
 		return nil, fmt.Errorf("failed to get virtual cluster version : %w", err)
 	}
 
+	translatorLog := loghelper.New("pods-syncer-translator")
+	resourceScaler, err := NewResourceScaler(ctx.Config.Sync.ToHost.Pods.ResourceScaler, translatorLog)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create pod resource scaler: %w", err)
+	}
+
 	return &translator{
 		vClientConfig: ctx.VirtualManager.GetConfig(),
 		vClient:       ctx.VirtualManager.GetClient(),
@@ -113,7 +120,7 @@ func NewTranslator(ctx *synccontext.RegisterContext, eventRecorder events.EventR
 		pClient:         ctx.HostManager.GetClient(),
 		imageTranslator: imageTranslator,
 		eventRecorder:   eventRecorder,
-		log:             loghelper.New("pods-syncer-translator"),
+		log:             translatorLog,
 
 		serviceAccountSecretsEnabled: ctx.Config.Sync.ToHost.Pods.UseSecretsForSATokens,
 		clusterDomain:                ctx.Config.Networking.Advanced.ClusterDomain,
@@ -140,6 +147,7 @@ func NewTranslator(ctx *synccontext.RegisterContext, eventRecorder events.EventR
 		resourceClaimTemplateEnabled: ctx.Config.Sync.ToHost.ResourceClaimTemplates.Enabled,
 
 		enforcedTolerations: parseEnforcedTolerations(ctx.Config.Sync.ToHost.Pods.EnforceTolerations),
+		resourceScaler:      resourceScaler,
 	}, nil
 }
 
@@ -177,6 +185,12 @@ type translator struct {
 	// enforcedTolerations are tolerations from vcluster config that must always be present
 	// on the physical pod, both at creation time and when the virtual pod's tolerations change.
 	enforcedTolerations []corev1.Toleration
+
+	resourceScaler *ResourceScaler
+}
+
+func (t *translator) ScaleContainerResourcesForPod(vPod *corev1.Pod, resources corev1.ResourceRequirements) corev1.ResourceRequirements {
+	return t.resourceScaler.ScaleContainerResourcesForPod(vPod, resources)
 }
 
 func (t *translator) Translate(ctx *synccontext.SyncContext, vPod *corev1.Pod, services []*corev1.Service, dnsIP string, kubeIP string) (*corev1.Pod, error) {
@@ -430,6 +444,9 @@ func (t *translator) Translate(ctx *synccontext.SyncContext, vPod *corev1.Pod, s
 			pPod.Spec.Tolerations = append(pPod.Spec.Tolerations, toleration)
 		}
 	}
+
+	// scale host pod CPU and memory requests while preserving virtual pod specs
+	t.resourceScaler.ScalePod(vPod, pPod)
 
 	return pPod, nil
 }

@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1632,6 +1634,91 @@ type SyncPods struct {
 
 	// HybridScheduling is used to enable and configure hybrid scheduling for pods in the virtual cluster.
 	HybridScheduling HybridScheduling `json:"hybridScheduling,omitempty"`
+
+	// ResourceScaler configures optional host-side scaling of container CPU and memory requests when syncing pods to the host cluster.
+	ResourceScaler SyncPodResourceScaler `json:"resourceScaler,omitempty"`
+}
+
+type SyncPodResourceScaler struct {
+	// Enabled specifies if scaling container CPU and memory requests on synced host pods is enabled.
+	Enabled bool `json:"enabled,omitempty"`
+
+	// CPURequestRatio is the multiplier applied to container CPU requests (in the range 0 to 1 inclusive). A value of 0 or 1 disables CPU request scaling.
+	CPURequestRatio ScaleRatio `json:"cpuRequestRatio,omitempty"`
+
+	// MemoryRequestRatio is the multiplier applied to container memory requests (in the range 0 to 1 inclusive). A value of 0 or 1 disables memory request scaling.
+	MemoryRequestRatio ScaleRatio `json:"memoryRequestRatio,omitempty"`
+
+	// MinCPU is the minimum floor for scaled CPU requests (Kubernetes quantity, e.g. "50m"). Original requests below this floor are preserved and never scaled up.
+	MinCPU string `json:"minCpu,omitempty"`
+
+	// MinMemory is the minimum floor for scaled memory requests (Kubernetes quantity, e.g. "128Mi"). Original requests below this floor are preserved and never scaled up.
+	MinMemory string `json:"minMemory,omitempty"`
+
+	// ExcludeNamespaces lists virtual namespaces whose pods are excluded from request scaling.
+	ExcludeNamespaces []string `json:"excludeNamespaces,omitempty"`
+}
+
+// ScaleRatio represents a scaling multiplier between 0 and 1 inclusive.
+// It accepts both JSON/YAML numbers (e.g. 0.2) and numeric strings (e.g. "0.2", as produced by Helm --set).
+type ScaleRatio float64
+
+func (r *ScaleRatio) UnmarshalJSON(data []byte) error {
+	var raw any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	switch v := raw.(type) {
+	case nil:
+		*r = 0
+		return nil
+	case float64:
+		*r = ScaleRatio(v)
+		return nil
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			*r = 0
+			return nil
+		}
+		parsed, err := strconv.ParseFloat(trimmed, 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+			return fmt.Errorf("invalid scale ratio %q", v)
+		}
+		*r = ScaleRatio(parsed)
+		return nil
+	default:
+		return fmt.Errorf("scale ratio must be a number or numeric string, got %T", raw)
+	}
+}
+
+func (r *ScaleRatio) UnmarshalYAML(node *yamlv3.Node) error {
+	if node.Kind != yamlv3.ScalarNode {
+		return fmt.Errorf("scale ratio must be a number or numeric string")
+	}
+	if node.Tag == "!!null" {
+		*r = 0
+		return nil
+	}
+	trimmed := strings.TrimSpace(node.Value)
+	if trimmed == "" {
+		*r = 0
+		return nil
+	}
+	parsed, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+		return fmt.Errorf("invalid scale ratio %q", node.Value)
+	}
+	*r = ScaleRatio(parsed)
+	return nil
+}
+
+func (ScaleRatio) JSONSchemaExtend(base *jsonschema.Schema) {
+	base.Type = ""
+	base.OneOf = []*jsonschema.Schema{
+		{Type: "number"},
+		{Type: "string"},
+	}
 }
 
 type SyncRewriteHosts struct {

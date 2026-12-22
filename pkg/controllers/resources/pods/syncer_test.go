@@ -15,9 +15,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/pod-security-admission/api"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	baseconfig "github.com/loft-sh/vcluster/config"
 	"github.com/loft-sh/vcluster/pkg/config"
 	podtranslate "github.com/loft-sh/vcluster/pkg/controllers/resources/pods/translate"
+	"github.com/loft-sh/vcluster/pkg/scheme"
 	"github.com/loft-sh/vcluster/pkg/specialservices"
 	"github.com/loft-sh/vcluster/pkg/syncer/synccontext"
 	syncertesting "github.com/loft-sh/vcluster/pkg/syncer/testing"
@@ -725,7 +728,7 @@ func TestBuildResizePatch(t *testing.T) {
 		vPod := makePod("30Mi")
 		pPod := makePod("20Mi")
 
-		patchBytes, err := buildHostPodContainersResourcesResizePatch(vPod, pPod)
+		patchBytes, err := buildHostPodContainersResourcesResizePatch(nil, vPod, pPod, nil, false)
 		assert.NilError(t, err)
 		assert.Assert(t, patchBytes != nil)
 
@@ -742,7 +745,7 @@ func TestBuildResizePatch(t *testing.T) {
 		vPod := makePod("20Mi")
 		pPod := makePod("20Mi")
 
-		patchBytes, err := buildHostPodContainersResourcesResizePatch(vPod, pPod)
+		patchBytes, err := buildHostPodContainersResourcesResizePatch(nil, vPod, pPod, nil, false)
 		assert.NilError(t, err)
 		assert.Assert(t, patchBytes == nil)
 	})
@@ -771,7 +774,7 @@ func TestBuildResizePatch(t *testing.T) {
 			},
 		})
 
-		patchBytes, err := buildHostPodContainersResourcesResizePatch(vPod, pPod)
+		patchBytes, err := buildHostPodContainersResourcesResizePatch(nil, vPod, pPod, nil, false)
 		assert.NilError(t, err)
 		assert.Assert(t, patchBytes != nil)
 
@@ -796,7 +799,7 @@ func TestBuildResizePatch(t *testing.T) {
 		})
 		pPod := makePod("20Mi")
 
-		patchBytes, err := buildHostPodContainersResourcesResizePatch(vPod, pPod)
+		patchBytes, err := buildHostPodContainersResourcesResizePatch(nil, vPod, pPod, nil, false)
 		assert.NilError(t, err)
 		assert.Assert(t, patchBytes != nil)
 
@@ -806,4 +809,202 @@ func TestBuildResizePatch(t *testing.T) {
 		assert.Equal(t, len(patch.Spec.Containers), 1)
 		assert.Equal(t, patch.Spec.Containers[0].Name, "c1")
 	})
+
+	t.Run("does not drift when host pod requests match scaled virtual requests", func(t *testing.T) {
+		scaler, err := podtranslate.NewResourceScaler(baseconfig.SyncPodResourceScaler{
+			Enabled:            true,
+			CPURequestRatio:    0.2,
+			MemoryRequestRatio: 0.4,
+			MinCPU:             "50m",
+			MinMemory:          "128Mi",
+		}, nil)
+		assert.NilError(t, err)
+
+		vPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Name:  "c1",
+						Image: "nginx",
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("1"),
+								corev1.ResourceMemory: resource.MustParse("1Gi"),
+							},
+							Limits: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("2"),
+								corev1.ResourceMemory: resource.MustParse("2Gi"),
+							},
+						},
+					},
+				},
+			},
+		}
+		pPod := vPod.DeepCopy()
+		scaler.ScalePod(vPod, pPod)
+
+		scaleFn := func(res corev1.ResourceRequirements) corev1.ResourceRequirements {
+			return scaler.ScaleContainerResourcesForPod(vPod, res)
+		}
+
+		// No drift when virtual pod has not changed (both with and without vPodOld).
+		patchBytes, err := buildHostPodContainersResourcesResizePatch(vPod.DeepCopy(), vPod, pPod, scaleFn, true)
+		assert.NilError(t, err)
+		assert.Assert(t, patchBytes == nil)
+		patchBytes, err = buildHostPodContainersResourcesResizePatch(nil, vPod, pPod, scaleFn, true)
+		assert.NilError(t, err)
+		assert.Assert(t, patchBytes == nil)
+
+		// Config/annotation change on running pod without virtual Resources change must not trigger /resize.
+		vPodOld := vPod.DeepCopy()
+		vPodDisabled := vPod.DeepCopy()
+		vPodDisabled.Annotations = map[string]string{podtranslate.ResourceScalerAnnotation: "disabled"}
+		patchBytes, err = buildHostPodContainersResourcesResizePatch(vPodOld, vPodDisabled, pPod, nil, true)
+		assert.NilError(t, err)
+		assert.Assert(t, patchBytes == nil)
+
+		// Pre-existing Guaranteed pod created before scaler was enabled must not be resized into Burstable.
+		vGuaranteed := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "legacy-guaranteed", Namespace: "default"},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Name:  "c1",
+						Image: "nginx",
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("1"),
+								corev1.ResourceMemory: resource.MustParse("1Gi"),
+							},
+							Limits: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("1"),
+								corev1.ResourceMemory: resource.MustParse("1Gi"),
+							},
+						},
+					},
+				},
+			},
+			Status: corev1.PodStatus{QOSClass: corev1.PodQOSGuaranteed},
+		}
+		pGuaranteed := vGuaranteed.DeepCopy()
+		// scaleFn is nil because pGuaranteed has no applied annotation and QOSClass is Guaranteed.
+		patchBytes, err = buildHostPodContainersResourcesResizePatch(nil, vGuaranteed, pGuaranteed, nil, true)
+		assert.NilError(t, err)
+		assert.Assert(t, patchBytes == nil)
+
+		// When virtual pod is resized in place, resize patch sends the scaled host requests.
+		vPodResized := vPod.DeepCopy()
+		vPodResized.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("2")
+		vPodResized.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory] = resource.MustParse("2Gi")
+
+		patchBytes, err = buildHostPodContainersResourcesResizePatch(vPodOld, vPodResized, pPod, scaleFn, true)
+		assert.NilError(t, err)
+		assert.Assert(t, patchBytes != nil)
+
+		var patch resizePatch
+		err = json.Unmarshal(patchBytes, &patch)
+		assert.NilError(t, err)
+		assert.Equal(t, len(patch.Spec.Containers), 1)
+		gotCPU := patch.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU]
+		gotMem := patch.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory]
+		assert.Assert(t, gotCPU.Cmp(resource.MustParse("400m")) == 0)
+		assert.Assert(t, gotMem.Cmp(resource.MustParse("819Mi")) == 0)
+	})
+}
+
+func TestSyncPodResourceScalerEndToEnd(t *testing.T) {
+	translate.Default = translate.NewSingleNamespaceTranslator(testingutil.DefaultTestTargetNamespace)
+	specialservices.Default = specialservices.NewDefaultServiceSyncer()
+	translate.VClusterName = testingutil.DefaultTestVClusterName
+
+	vNamespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "app-ns"}}
+	vPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "db-0",
+			Namespace: vNamespace.Name,
+			Labels:    map[string]string{"app": "db"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name:  "db",
+					Image: "mysql:8.0",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	vConfig := testingutil.NewFakeConfig()
+	vConfig.Sync.ToHost.Pods.ResourceScaler = baseconfig.SyncPodResourceScaler{
+		Enabled:            true,
+		CPURequestRatio:    0.2,
+		MemoryRequestRatio: 0.4,
+		MinCPU:             "50m",
+		MinMemory:          "128Mi",
+		ExcludeNamespaces:  []string{"kube-system"},
+	}
+
+	localDNSService := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      translate.Default.HostName(nil, "kube-dns", "kube-system").Name,
+			Namespace: testingutil.DefaultTestTargetNamespace,
+		},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: "2.2.2.2",
+		},
+	}
+
+	pClient := testingutil.NewFakeClient(scheme.Scheme, pVclusterService.DeepCopy(), localDNSService)
+	vClient := testingutil.NewFakeClient(scheme.Scheme, vNamespace.DeepCopy(), vPod.DeepCopy())
+	registerCtx := syncertesting.NewFakeRegisterContext(vConfig, pClient, vClient)
+	syncContext, rawSyncer := syncertesting.FakeStartSyncer(t, registerCtx, New)
+	ps := rawSyncer.(*podSyncer)
+
+	// Step 1: SyncToHost creates a scaled physical pod while preserving virtual pod requests.
+	_, err := ps.SyncToHost(syncContext, synccontext.NewSyncToHostEvent(vPod.DeepCopy()))
+	assert.NilError(t, err)
+
+	hostName := translate.Default.HostName(syncContext, vPod.Name, vPod.Namespace)
+	pPod := &corev1.Pod{}
+	assert.NilError(t, pClient.Get(syncContext, hostName, pPod))
+	assert.Assert(t, pPod.Spec.Containers[0].Resources.Requests.Cpu().Cmp(resource.MustParse("200m")) == 0)
+	assert.Assert(t, pPod.Spec.Containers[0].Resources.Requests.Memory().Cmp(resource.MustParse("819Mi")) == 0)
+	assert.Assert(t, pPod.Spec.Containers[0].Resources.Limits.Cpu().Cmp(resource.MustParse("1")) == 0)
+	assert.Assert(t, pPod.Spec.Containers[0].Resources.Limits.Memory().Cmp(resource.MustParse("2Gi")) == 0)
+	assert.Equal(t, pPod.Annotations[podtranslate.ResourceScalerAppliedAnnotation], "cpu=0.2,mem=0.4")
+
+	// Step 2: Subsequent Sync reconcile with host status update must not revert host requests or leak host annotation.
+	vPodLatest := &corev1.Pod{}
+	assert.NilError(t, vClient.Get(syncContext, client.ObjectKeyFromObject(vPod), vPodLatest))
+	pPodOld := pPod.DeepCopy()
+	pPod.Status.Phase = corev1.PodRunning
+	pPod.Status.QOSClass = corev1.PodQOSBurstable
+	assert.NilError(t, pClient.Status().Update(syncContext, pPod))
+
+	_, err = ps.Sync(syncContext, synccontext.NewSyncEventWithOld(pPodOld, pPod.DeepCopy(), vPodLatest.DeepCopy(), vPodLatest.DeepCopy()))
+	assert.NilError(t, err)
+
+	pPodAfter := &corev1.Pod{}
+	assert.NilError(t, pClient.Get(syncContext, hostName, pPodAfter))
+	assert.Assert(t, pPodAfter.Spec.Containers[0].Resources.Requests.Cpu().Cmp(resource.MustParse("200m")) == 0)
+	assert.Assert(t, pPodAfter.Spec.Containers[0].Resources.Requests.Memory().Cmp(resource.MustParse("819Mi")) == 0)
+	assert.Equal(t, pPodAfter.Annotations[podtranslate.ResourceScalerAppliedAnnotation], "cpu=0.2,mem=0.4")
+
+	vPodAfter := &corev1.Pod{}
+	assert.NilError(t, vClient.Get(syncContext, client.ObjectKeyFromObject(vPod), vPodAfter))
+	assert.Assert(t, vPodAfter.Spec.Containers[0].Resources.Requests.Cpu().Cmp(resource.MustParse("1")) == 0)
+	assert.Assert(t, vPodAfter.Spec.Containers[0].Resources.Requests.Memory().Cmp(resource.MustParse("2Gi")) == 0)
+	_, leaked := vPodAfter.Annotations[podtranslate.ResourceScalerAppliedAnnotation]
+	assert.Assert(t, !leaked)
 }

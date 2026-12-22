@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -53,6 +55,10 @@ func ValidateConfigAndSetDefaults(vConfig *VirtualClusterConfig) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	if err := validatePodResourceScaler(vConfig.Sync.ToHost.Pods.ResourceScaler); err != nil {
+		return err
 	}
 
 	// check if enable scheduler works correctly
@@ -231,6 +237,36 @@ func ValidateConfigAndSetDefaults(vConfig *VirtualClusterConfig) error {
 		vConfig.RBAC.EnableVolumeSnapshotRules.Enabled = "true"
 	}
 
+	return nil
+}
+
+func validatePodResourceScaler(scaler config.SyncPodResourceScaler) error {
+	cpuRatio := float64(scaler.CPURequestRatio)
+	if math.IsNaN(cpuRatio) || math.IsInf(cpuRatio, 0) || cpuRatio < 0 || cpuRatio > 1 {
+		return fmt.Errorf("sync.toHost.pods.resourceScaler.cpuRequestRatio must be in [0, 1], got %v", cpuRatio)
+	}
+	memRatio := float64(scaler.MemoryRequestRatio)
+	if math.IsNaN(memRatio) || math.IsInf(memRatio, 0) || memRatio < 0 || memRatio > 1 {
+		return fmt.Errorf("sync.toHost.pods.resourceScaler.memoryRequestRatio must be in [0, 1], got %v", memRatio)
+	}
+	if strings.TrimSpace(scaler.MinCPU) != "" {
+		q, err := resource.ParseQuantity(strings.TrimSpace(scaler.MinCPU))
+		if err != nil {
+			return fmt.Errorf("sync.toHost.pods.resourceScaler.minCpu %q is invalid: %w", scaler.MinCPU, err)
+		}
+		if q.Sign() < 0 {
+			return fmt.Errorf("sync.toHost.pods.resourceScaler.minCpu %q must be non-negative", scaler.MinCPU)
+		}
+	}
+	if strings.TrimSpace(scaler.MinMemory) != "" {
+		q, err := resource.ParseQuantity(strings.TrimSpace(scaler.MinMemory))
+		if err != nil {
+			return fmt.Errorf("sync.toHost.pods.resourceScaler.minMemory %q is invalid: %w", scaler.MinMemory, err)
+		}
+		if q.Sign() < 0 {
+			return fmt.Errorf("sync.toHost.pods.resourceScaler.minMemory %q must be non-negative", scaler.MinMemory)
+		}
+	}
 	return nil
 }
 
