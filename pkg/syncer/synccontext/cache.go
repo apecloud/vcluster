@@ -8,6 +8,7 @@ import (
 
 	"github.com/loft-sh/vcluster/pkg/scheme"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
@@ -49,76 +50,71 @@ func (o *BidirectionalObjectCache) Start(ctx *RegisterContext) error {
 		return fmt.Errorf("gvk for object: %w", err)
 	}
 
-	go func() {
-		wait.Until(func() {
-			syncContext := ctx.ToSyncContext("bidirectional-object-cache")
-			// clear up host cache
-			o.pCache.cache.Range(func(key, _ any) bool {
-				// check physical object
-				pName := key.(types.NamespacedName)
-				if objectExists(ctx, ctx.HostManager.GetClient(), pName, o.obj.DeepCopyObject().(client.Object)) {
-					return true
-				}
-
-				// check virtual object
-				vName := o.mapper.HostToVirtual(syncContext, pName, nil)
-				if vName.Name == "" {
-					o.pCache.cache.Delete(key)
-					klog.FromContext(syncContext).V(1).Info("Delete from host cache", "gvk", gvk.String(), "key", pName.String())
-					return true
-				} else if objectExists(ctx, ctx.VirtualManager.GetClient(), vName, o.obj.DeepCopyObject().(client.Object)) {
-					return true
-				}
-
-				// both host & virtual was not found, so we delete the object
-				o.pCache.cache.Delete(key)
-				o.vCache.cache.Delete(vName)
-				klog.FromContext(syncContext).V(1).Info("Delete from virtual & host cache", "gvk", gvk.String(), "key", pName.String())
-				return true
-			})
-
-			// clear up virtual cache
-			o.vCache.cache.Range(func(key, _ any) bool {
-				// check virtual object
-				vName := key.(types.NamespacedName)
-				if objectExists(ctx, ctx.VirtualManager.GetClient(), vName, o.obj.DeepCopyObject().(client.Object)) {
-					return true
-				}
-
-				// check host object
-				pName := o.mapper.VirtualToHost(syncContext, vName, nil)
-				if pName.Name == "" {
-					o.vCache.cache.Delete(key)
-					klog.FromContext(syncContext).V(1).Info("Delete from virtual cache", "gvk", gvk.String(), "key", vName.String())
-					return true
-				} else if objectExists(ctx, ctx.HostManager.GetClient(), pName, o.obj.DeepCopyObject().(client.Object)) {
-					return true
-				}
-
-				// both host & virtual was not found, so we delete the object in both caches
-				o.vCache.cache.Delete(key)
-				o.pCache.cache.Delete(vName)
-				klog.FromContext(syncContext).V(1).Info("Delete from virtual & host cache", "gvk", gvk.String(), "key", vName.String())
-				return true
-			})
-		}, time.Minute, ctx.Done())
-	}()
-
+	go wait.Until(func() { o.gc(ctx, gvk) }, time.Minute, ctx.Done())
 	return nil
 }
 
-func objectExists(ctx context.Context, kubeClient client.Client, key types.NamespacedName, obj client.Object) bool {
-	err := kubeClient.Get(ctx, key, obj)
-	if err != nil {
-		if !kerrors.IsNotFound(err) {
-			klog.FromContext(ctx).Error(err, "error getting object in object cache garbage collection")
+func (o *BidirectionalObjectCache) gc(ctx *RegisterContext, gvk schema.GroupVersionKind) {
+	syncCtx := ctx.ToSyncContext("bidirectional-object-cache")
+	sweep := func(cache, peer *ObjectCache, localClient, peerClient client.Client,
+		mapPeer func(*SyncContext, types.NamespacedName, client.Object) types.NamespacedName) {
+		cache.cache.Range(func(key, val any) bool {
+			name := key.(types.NamespacedName)
+			state := o.checkCachedObject(ctx, localClient, name, val.(client.Object))
+			if state == cacheKeep {
+				return true
+			}
+
+			// A replacement invalidates this entry even if its peer still exists.
+			if state == cacheUIDMismatch && !cache.cache.CompareAndDelete(key, val) {
+				return true
+			}
+			peerName := mapPeer(syncCtx, name, nil)
+			var peerObj client.Object
+			if peerName.Name != "" {
+				peerObj, _ = peer.Get(peerName)
+				if o.checkCachedObject(ctx, peerClient, peerName, peerObj) != cacheNotFound {
+					// Preserve ordinary single-sided deletions for the syncer.
+					return true
+				}
+			}
+
+			if state == cacheNotFound && !cache.cache.CompareAndDelete(key, val) {
+				return true
+			}
+			if peerObj != nil {
+				peer.cache.CompareAndDelete(peerName, peerObj)
+			}
+			klog.FromContext(ctx).V(1).Info("Delete from object cache", "gvk", gvk.String(), "key", name.String())
 			return true
-		}
-
-		return false
+		})
 	}
+	sweep(o.pCache, o.vCache, syncCtx.HostClient, syncCtx.VirtualClient, o.mapper.HostToVirtual)
+	sweep(o.vCache, o.pCache, syncCtx.VirtualClient, syncCtx.HostClient, o.mapper.VirtualToHost)
+}
 
-	return true
+type cacheState int
+
+const (
+	cacheKeep cacheState = iota
+	cacheNotFound
+	cacheUIDMismatch
+)
+
+func (o *BidirectionalObjectCache) checkCachedObject(ctx context.Context, kubeClient client.Client, key types.NamespacedName, cached client.Object) cacheState {
+	obj := o.obj.DeepCopyObject().(client.Object)
+	err := kubeClient.Get(ctx, key, obj)
+	if kerrors.IsNotFound(err) {
+		return cacheNotFound
+	}
+	if err != nil {
+		klog.FromContext(ctx).Error(err, "error getting object in object cache garbage collection")
+		return cacheKeep
+	}
+	if cached != nil && cached.GetUID() != "" && obj.GetUID() != "" && cached.GetUID() != obj.GetUID() {
+		return cacheUIDMismatch
+	}
+	return cacheKeep
 }
 
 func newObjectCache() *ObjectCache {

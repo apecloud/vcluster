@@ -628,3 +628,202 @@ func TestReconcile(t *testing.T) {
 		}
 	}
 }
+
+// Record the actual old objects passed by Reconcile. In particular a stale HostOld
+// would cause the pod syncer to delete the new virtual pod instead of creating its peer.
+type cachePodSyncer struct {
+	syncertypes.GenericTranslator
+	event     *synccontext.SyncEvent[*corev1.Pod]
+	toHost    *synccontext.SyncToHostEvent[*corev1.Pod]
+	toVirtual *synccontext.SyncToVirtualEvent[*corev1.Pod]
+}
+
+func (s *cachePodSyncer) Syncer() syncertypes.Sync[client.Object] {
+	return ToGenericSyncer[*corev1.Pod](s)
+}
+
+func (s *cachePodSyncer) Sync(_ *synccontext.SyncContext, event *synccontext.SyncEvent[*corev1.Pod]) (ctrl.Result, error) {
+	s.event = event
+	return ctrl.Result{}, nil
+}
+
+func (s *cachePodSyncer) SyncToHost(ctx *synccontext.SyncContext, event *synccontext.SyncToHostEvent[*corev1.Pod]) (ctrl.Result, error) {
+	s.toHost = event
+	if event.HostOld != nil {
+		return ctrl.Result{}, nil
+	}
+	key := s.VirtualToHost(ctx, client.ObjectKeyFromObject(event.Virtual), event.Virtual)
+	return patcher.CreateHostObject(ctx, event.Virtual, translate.HostMetadata(event.Virtual, key), s.EventRecorder(), true)
+}
+
+func (s *cachePodSyncer) SyncToVirtual(_ *synccontext.SyncContext, event *synccontext.SyncToVirtualEvent[*corev1.Pod]) (ctrl.Result, error) {
+	s.toVirtual = event
+	return ctrl.Result{}, nil
+}
+
+func TestReconcileRecreatedPods(t *testing.T) {
+	vKey := types.NamespacedName{Namespace: "default", Name: "pod"}
+	pKey := translate.NewSingleNamespaceTranslator(testingutil.DefaultTestTargetNamespace).HostName(nil, vKey.Name, vKey.Namespace)
+	req := ctrl.Request{NamespacedName: vKey}
+	v1 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: vKey.Namespace, Name: vKey.Name, UID: "v1", ResourceVersion: "99",
+			Labels: map[string]string{"old": "label"}, Annotations: map[string]string{"old": "annotation"},
+		},
+		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+	}
+	p1 := translate.HostMetadata(v1, pKey)
+	p1.UID, p1.ResourceVersion = "p1", "99"
+	v2 := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: vKey.Namespace, Name: vKey.Name, UID: "v2", ResourceVersion: "2",
+		Labels: map[string]string{"new": "label"}, Annotations: map[string]string{"new": "annotation"},
+	}}
+	p2 := translate.HostMetadata(v2, pKey)
+	p2.UID, p2.ResourceVersion = "p2", "3"
+
+	newClient := func(pod *corev1.Pod) *testingutil.FakeIndexClient {
+		if pod == nil {
+			return testingutil.NewFakeClient(scheme.Scheme)
+		}
+		return testingutil.NewFakeClient(scheme.Scheme, pod.DeepCopy())
+	}
+	setup := func(t *testing.T, v, p *corev1.Pod) (*SyncController, *cachePodSyncer) {
+		t.Helper()
+		ctx := syncertesting.NewFakeRegisterContext(testingutil.NewFakeConfig(), newClient(p), newClient(v))
+		mapper, err := ctx.Mappings.ByGVK(mappings.Pods())
+		assert.NilError(t, err)
+		s := &cachePodSyncer{GenericTranslator: translator.NewGenericTranslator(ctx, "pods", &corev1.Pod{}, mapper)}
+		r, err := NewSyncController(ctx, s)
+		assert.NilError(t, err)
+		r.objectCache = synccontext.NewBidirectionalObjectCache(s.Resource(), s)
+		r.objectCache.Virtual().Put(v1.DeepCopy())
+		r.objectCache.Host().Put(p1.DeepCopy())
+		return r, s
+	}
+	reconcile := func(t *testing.T, r *SyncController) {
+		t.Helper()
+		result, err := r.Reconcile(t.Context(), req)
+		assert.NilError(t, err)
+		assert.Equal(t, result, ctrl.Result{})
+	}
+
+	t.Run("new UIDs ignore old higher versions and metadata", func(t *testing.T) {
+		r, s := setup(t, v2, p2)
+		reconcile(t, r)
+		assert.Assert(t, s.event != nil)
+		want := v2.DeepCopy()
+		want.Labels, want.ResourceVersion = nil, "1"
+		assert.DeepEqual(t, s.event.VirtualOld, want)
+		assert.DeepEqual(t, s.event.HostOld, p2)
+		s.event.Host.Annotations["new"] = "modified"
+		cached, _ := r.objectCache.Host().Get(pKey)
+		assert.Equal(t, cached.GetAnnotations()["new"], "annotation")
+	})
+
+	for _, terminating := range []bool{false, true} {
+		t.Run(fmt.Sprintf("new virtual pod after host disappears, terminating=%t", terminating), func(t *testing.T) {
+			var host *corev1.Pod
+			if terminating {
+				host = p1.DeepCopy()
+				now := metav1.Now()
+				host.DeletionTimestamp = &now
+				host.Finalizers = []string{"example.com/cleanup"}
+			}
+			r, s := setup(t, v2, host)
+			if terminating {
+				result, err := r.Reconcile(t.Context(), req)
+				assert.NilError(t, err)
+				assert.Equal(t, result, ctrl.Result{RequeueAfter: time.Second})
+				cached, _ := r.objectCache.Virtual().Get(vKey)
+				assert.Equal(t, cached.GetUID(), v2.UID)
+				_, ok := r.objectCache.Host().Get(pKey)
+				assert.Assert(t, ok)
+				host.Finalizers = nil
+				assert.NilError(t, r.physicalClient.Update(t.Context(), host))
+			} else {
+				// No annotation is available to help identify this orphan.
+				old := p1.DeepCopy()
+				delete(old.Annotations, translate.UIDAnnotation)
+				r.objectCache.Host().Put(old)
+			}
+			reconcile(t, r)
+			assert.Assert(t, s.toHost != nil && s.toHost.HostOld == nil)
+			created := &corev1.Pod{}
+			assert.NilError(t, r.physicalClient.Get(t.Context(), pKey, created))
+			assert.Equal(t, created.Annotations[translate.UIDAnnotation], string(v2.UID))
+			assert.NilError(t, r.virtualClient.Get(t.Context(), vKey, &corev1.Pod{}))
+		})
+	}
+
+	t.Run("new host pod without virtual peer", func(t *testing.T) {
+		r, s := setup(t, nil, p2)
+		reconcile(t, r)
+		assert.Assert(t, s.toVirtual != nil && s.toVirtual.VirtualOld == nil)
+		_, ok := r.objectCache.Virtual().Get(vKey)
+		assert.Assert(t, !ok)
+	})
+
+	t.Run("recreating virtual resource keeps live host baseline", func(t *testing.T) {
+		host := p1.DeepCopy()
+		host.ResourceVersion = "100"
+		host.Annotations["new"] = "changed"
+		r, s := setup(t, v2, host)
+		r.options.DisableUIDDeletion = true
+		reconcile(t, r)
+		assert.Assert(t, s.event != nil)
+		assert.Equal(t, s.event.VirtualOld.UID, v2.UID)
+		assert.DeepEqual(t, s.event.HostOld, p1)
+	})
+
+	for _, tc := range []struct {
+		name                  string
+		cachedUID, currentUID types.UID
+		kind                  string
+		disabled, keepHost    bool
+	}{
+		{"same UID preserves normal deletion", "v1", "v1", "", false, true},
+		{"empty current UID", "v1", "", "", false, true},
+		{"empty cached UID", "", "v1", "", false, true},
+		{"different kind", "v2", "v2", "another kind", false, true},
+		{"disabled UID deletion", "v2", "v2", "", true, true},
+		{"old host without kind", "v2", "v2", "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := v2.DeepCopy()
+			current.UID = tc.currentUID
+			r, _ := setup(t, current, nil)
+			r.options.DisableUIDDeletion = tc.disabled
+			oldV, oldP := v1.DeepCopy(), p1.DeepCopy()
+			oldV.UID = tc.cachedUID
+			oldP.Annotations[translate.KindAnnotation] = tc.kind
+			r.objectCache.Virtual().Put(oldV)
+			r.objectCache.Host().Put(oldP)
+			v, _, p, _, err := r.getObjects(r.newSyncContext(t.Context(), req.Name), req, ctrl.Request{})
+			assert.NilError(t, err)
+			assert.Assert(t, v == oldV)
+			assert.Equal(t, p == oldP, tc.keepHost)
+		})
+	}
+
+	t.Run("both gone", func(t *testing.T) {
+		r, _ := setup(t, nil, nil)
+		reconcile(t, r)
+		_, vOK := r.objectCache.Virtual().Get(vKey)
+		_, pOK := r.objectCache.Host().Get(pKey)
+		assert.Assert(t, !vOK && !pOK)
+	})
+
+	t.Run("late cache write cannot replace a new UID at the same version", func(t *testing.T) {
+		r, _ := setup(t, nil, nil)
+		v, p := v2.DeepCopy(), p2.DeepCopy()
+		v.ResourceVersion, p.ResourceVersion = "99", "99"
+		r.objectCache.Virtual().Put(v)
+		r.objectCache.Host().Put(p)
+		currentV, currentP := v1.DeepCopy(), p1.DeepCopy()
+		currentV.ResourceVersion, currentP.ResourceVersion = "100", "100"
+		r.updateObjectCache(v1, currentV, p1, currentP)
+		gotV, _ := r.objectCache.Virtual().Get(vKey)
+		gotP, _ := r.objectCache.Host().Get(pKey)
+		assert.Assert(t, gotV == v && gotP == p)
+	})
+}

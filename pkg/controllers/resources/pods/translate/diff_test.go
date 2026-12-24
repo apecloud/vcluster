@@ -1,18 +1,105 @@
 package translate
 
 import (
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/loft-sh/vcluster/pkg/scheme"
 	"github.com/loft-sh/vcluster/pkg/syncer/synccontext"
 	generictesting "github.com/loft-sh/vcluster/pkg/syncer/testing"
 	"github.com/loft-sh/vcluster/pkg/util/loghelper"
 	testingutil "github.com/loft-sh/vcluster/pkg/util/testing"
+	"github.com/loft-sh/vcluster/pkg/util/translate"
 	"gotest.tools/v3/assert"
 	"gotest.tools/v3/assert/cmp"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestDiffPodConditions(t *testing.T) {
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "testns", Labels: map[string]string{corev1.LabelMetadataName: "testns"},
+	}}
+	vClient := testingutil.NewFakeClient(scheme.Scheme, namespace)
+	pClient := testingutil.NewFakeClient(scheme.Scheme)
+	ctx := generictesting.NewFakeRegisterContext(testingutil.NewFakeConfig(), pClient, vClient).ToSyncContext("test")
+	tr := &translator{vClient: vClient}
+
+	type conditions = []corev1.PodCondition
+	scheduled := corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Unix(10, 0))}
+	bound := scheduled
+	bound.LastTransitionTime = metav1.NewTime(time.Unix(20, 0))
+	ready := corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue}
+	restarting := corev1.PodCondition{Type: corev1.AllContainersRestarting, Status: corev1.ConditionTrue}
+	builtins := conditions{
+		{Type: corev1.PodReadyToStartContainers, Status: corev1.ConditionTrue},
+		{Type: corev1.PodInitialized, Status: corev1.ConditionTrue},
+		ready,
+		{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+		scheduled,
+		{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue},
+		{Type: corev1.PodResizePending, Status: corev1.ConditionTrue},
+		{Type: corev1.PodResizeInProgress, Status: corev1.ConditionTrue},
+		restarting,
+	}
+	virtualBuiltins := slices.Clone(builtins)
+	for i := range virtualBuiltins {
+		virtualBuiltins[i].Status = corev1.ConditionFalse
+	}
+	gate := corev1.PodCondition{Type: "example.com/Gate", Status: corev1.ConditionFalse}
+	done := corev1.PodCondition{Type: gate.Type, Status: corev1.ConditionTrue}
+	other := corev1.PodCondition{Type: "example.com/Other", Status: corev1.ConditionTrue}
+	timedGate := gate
+	timedGate.LastTransitionTime = metav1.NewTime(time.Unix(10, 0).UTC())
+	sameGate := timedGate
+	sameGate.LastTransitionTime = metav1.NewTime(time.Unix(10, 0).In(time.FixedZone("CST", 8*3600)))
+
+	for _, tc := range []struct {
+		name                     string
+		old, virtual, host, want conditions
+	}{
+		{"all built-ins come from host in host order", nil, virtualBuiltins, builtins, builtins},
+		{"bind after requeue", conditions{}, conditions{bound}, builtins, builtins},
+		{"steady state", builtins, builtins, builtins, builtins},
+		{"host removes transient conditions", builtins, builtins, conditions{ready}, conditions{ready}},
+		{"virtual adds gates in order", nil, conditions{other, gate}, conditions{ready}, conditions{ready, other, gate}},
+		{"virtual updates in place", conditions{gate}, conditions{done}, conditions{scheduled, gate, ready}, conditions{scheduled, done, ready}},
+		{"virtual deletes", conditions{gate}, nil, conditions{ready, gate}, conditions{ready}},
+		{"host adds", nil, nil, conditions{gate}, conditions{gate}},
+		{"host updates", conditions{gate}, conditions{gate}, conditions{done}, conditions{done}},
+		{"host deletes", conditions{gate}, conditions{gate}, nil, nil},
+		{"equivalent timestamps preserve host deletion", conditions{timedGate}, conditions{sameGate}, nil, nil},
+		{"concurrent updates", conditions{gate, other}, conditions{done}, conditions{ready, gate, restarting, other}, conditions{ready, done, restarting}},
+		{"virtual wins conflict", conditions{gate}, conditions{done}, conditions{{Type: gate.Type, Status: corev1.ConditionUnknown}}, conditions{done}},
+		{"first custom occurrence wins", nil, conditions{done, gate, other, other}, conditions{gate, gate, ready, ready}, conditions{done, ready, ready, other}},
+		{"empty", nil, conditions{}, conditions{}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vOld := &corev1.Pod{Status: corev1.PodStatus{Conditions: tc.old}}
+			v := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "testns"},
+				Status:     corev1.PodStatus{Conditions: slices.Clone(tc.virtual), QOSClass: corev1.PodQOSGuaranteed},
+			}
+			p := &corev1.Pod{Status: corev1.PodStatus{Conditions: slices.Clone(tc.host)}}
+			assert.NilError(t, tr.Diff(ctx, synccontext.NewSyncEventWithOld(vOld.DeepCopy(), p, vOld, v)))
+			assert.DeepEqual(t, p.Status.Conditions, tc.want)
+			assert.DeepEqual(t, v.Status.Conditions, tc.want)
+			assert.Equal(t, v.Status.QOSClass, corev1.PodQOSGuaranteed)
+		})
+	}
+
+	t.Run("no old objects", func(t *testing.T) {
+		v := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "testns"}, Status: corev1.PodStatus{Conditions: conditions{bound, gate}}}
+		p := &corev1.Pod{Status: corev1.PodStatus{Conditions: conditions{ready, scheduled}}}
+		event := synccontext.NewSyncEvent(p, v)
+		assert.NilError(t, tr.Diff(ctx, event))
+		assert.DeepEqual(t, p.Status.Conditions, conditions{ready, scheduled, gate})
+		assert.DeepEqual(t, v.Status.Conditions, p.Status.Conditions)
+		assert.Assert(t, event.VirtualOld == nil && event.HostOld == nil)
+		assert.Equal(t, p.Labels[translate.HostLabelNamespace(corev1.LabelMetadataName)], "testns")
+	})
+}
 
 // TestDiffTolerationSync verifies toleration reconciliation in calcSpecDiff, which runs
 // unconditionally on every reconcile. The algorithm: (1) start with virtual pod's tolerations,

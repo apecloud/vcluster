@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/loft-sh/vcluster/pkg/syncer/synccontext"
@@ -120,6 +121,111 @@ func conditionStatus(pod *corev1.Pod, conditionType corev1.PodConditionType) cor
 		}
 	}
 	return ""
+}
+
+func assertHostConflict(t *testing.T, err error, operation string) {
+	t.Helper()
+	assert.ErrorContains(t, err, "patch host object: "+operation+":")
+	var aggregate utilerrors.Aggregate
+	assert.Assert(t, errors.As(err, &aggregate))
+	assert.Equal(t, len(aggregate.Errors()), 1)
+	assert.Assert(t, kerrors.IsConflict(aggregate.Errors()[0]), "expected a 409, got %v", err)
+}
+
+func TestSyncBindDoesNotWriteHost(t *testing.T) {
+	f := newConflictFixture(t)
+	assert.NilError(t, f.sync(f.host(), f.virtual()))
+	// Bind requeues without advancing the empty virtual baseline.
+	v := f.virtual()
+	v.Status.Conditions = nil
+	f.syncCtx.ObjectCache.Virtual().Put(v.DeepCopy())
+	setCondition(v, corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue, Reason: "Bound"})
+	f.updateStatus(f.vClient, v)
+	p := f.host()
+	setCondition(p, corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue, Reason: "Scheduled"})
+	setCondition(p, corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue})
+	f.updateStatus(f.pClient, p)
+
+	f.syncCtx.HostClient = rejectingClient{Client: f.syncCtx.HostClient}
+	assert.NilError(t, f.sync(f.host(), f.virtual()))
+	assert.DeepEqual(t, f.virtual().Status.Conditions, p.Status.Conditions)
+	assert.NilError(t, f.sync(f.host(), f.virtual()))
+	assert.Equal(t, f.host().ResourceVersion, p.ResourceVersion)
+}
+
+func TestSyncConcurrentConditionsAfterHostConflict(t *testing.T) {
+	ready := corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue}
+	initialized := corev1.PodCondition{Type: corev1.PodInitialized, Status: corev1.ConditionTrue}
+	containers := corev1.PodCondition{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}
+	pending := corev1.PodCondition{Type: doneCondition, Status: corev1.ConditionFalse, Reason: "InProgress"}
+	done := corev1.PodCondition{Type: doneCondition, Status: corev1.ConditionTrue, Reason: "Done"}
+	gate := corev1.PodCondition{Type: "example.com/Gate", Status: corev1.ConditionTrue}
+	hostConditions := []corev1.PodCondition{ready, pending, initialized, containers}
+	for _, tc := range []struct {
+		name          string
+		virtual, want []corev1.PodCondition
+	}{
+		{"add", []corev1.PodCondition{pending, gate}, []corev1.PodCondition{ready, pending, initialized, containers, gate}},
+		{"update", []corev1.PodCondition{done}, []corev1.PodCondition{ready, done, initialized, containers}},
+		{"delete", nil, []corev1.PodCondition{ready, initialized, containers}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newConflictFixture(t)
+			// Populate host annotations first so only the status write can conflict.
+			assert.NilError(t, f.sync(f.host(), f.virtual()))
+			v := f.virtual()
+			v.Status.Conditions = append(v.Status.Conditions[:1], tc.virtual...)
+			f.updateStatus(f.vClient, v)
+			seen := f.host()
+			seen.Status.Conditions = hostConditions
+			f.updateStatus(f.pClient, seen)
+			latest := seen.DeepCopy()
+			latest.Status.Phase = corev1.PodRunning
+			f.updateStatus(f.pClient, latest)
+
+			assertHostConflict(t, f.sync(seen.DeepCopy(), f.virtual()), "update object status")
+			written := f.virtual()
+			assert.DeepEqual(t, written.Status.Conditions, tc.want)
+			assert.DeepEqual(t, f.host().Status.Conditions, hostConditions)
+			cached, ok := f.syncCtx.ObjectCache.Virtual().Get(f.vKey)
+			assert.Assert(t, ok)
+			assert.Equal(t, cached.GetResourceVersion(), written.ResourceVersion)
+			assert.DeepEqual(t, cached.(*corev1.Pod).Status.Conditions, hostConditions)
+
+			assert.NilError(t, f.sync(f.host(), f.virtual()))
+			assert.DeepEqual(t, f.host().Status.Conditions, tc.want)
+			assert.DeepEqual(t, f.virtual().Status.Conditions, tc.want)
+			assert.Equal(t, f.virtual().Status.Phase, corev1.PodRunning)
+		})
+	}
+}
+
+func TestSyncDoesNotRestoreTransientHostGateAfterConflict(t *testing.T) {
+	f := newConflictFixture(t)
+	assert.NilError(t, f.sync(f.host(), f.virtual()))
+	v := f.virtual()
+	metav1.SetMetaDataLabel(&v.ObjectMeta, "app", "web")
+	f.update(f.vClient, v)
+
+	// The host removes the gate before the virtual label can be written.
+	original := f.host()
+	seen := original.DeepCopy()
+	gate := corev1.PodCondition{Type: "example.com/Gate", Status: corev1.ConditionTrue}
+	setCondition(seen, gate)
+	f.updateStatus(f.pClient, seen)
+	latest := seen.DeepCopy()
+	latest.Status.Conditions = original.Status.Conditions
+	f.updateStatus(f.pClient, latest)
+
+	assertHostConflict(t, f.sync(seen.DeepCopy(), f.virtual()), "update object")
+	cached, ok := f.syncCtx.ObjectCache.Virtual().Get(f.vKey)
+	assert.Assert(t, ok)
+	assert.DeepEqual(t, cached.(*corev1.Pod).Status.Conditions, seen.Status.Conditions)
+	assert.DeepEqual(t, f.virtual().Status.Conditions, seen.Status.Conditions)
+	assert.NilError(t, f.sync(f.host(), f.virtual()))
+	assert.DeepEqual(t, f.host().Status.Conditions, original.Status.Conditions)
+	assert.DeepEqual(t, f.virtual().Status.Conditions, original.Status.Conditions)
+	assert.Equal(t, f.host().Labels["app"], "web")
 }
 
 // A custom condition set on the virtual pod must reach the host pod even when the host

@@ -267,6 +267,23 @@ func (r *SyncController) Reconcile(ctx context.Context, vReq reconcile.Request) 
 	return ctrl.Result{}, nil
 }
 
+func uidMismatch(cached, current client.Object) bool {
+	if cached == nil || current == nil {
+		return false
+	}
+	oldUID, uid := cached.GetUID(), current.GetUID()
+	return oldUID != "" && uid != "" && oldUID != uid
+}
+
+func (r *SyncController) hostCacheBelongsToOtherVirtualUID(pObjOld, vObj client.Object) bool {
+	if r.options.DisableUIDDeletion || vObj.GetUID() == "" {
+		return false
+	}
+	annotations := pObjOld.GetAnnotations()
+	uid, kind := annotations[translate.UIDAnnotation], annotations[translate.KindAnnotation]
+	return uid != "" && uid != string(vObj.GetUID()) && (kind == "" || kind == r.syncer.GroupVersionKind().String())
+}
+
 func (r *SyncController) getObjects(ctx *synccontext.SyncContext, vReq, pReq ctrl.Request) (vObjOld, vObj, pObjOld, pObj client.Object, err error) {
 	// get virtual object
 	exclude, vObj, err := r.getVirtualObject(ctx, vReq.NamespacedName)
@@ -291,9 +308,35 @@ func (r *SyncController) getObjects(ctx *synccontext.SyncContext, vReq, pReq ctr
 
 	// retrieve the old objects
 	if r.objectCache != nil {
-		var ok bool
-		vObjOld, ok = r.objectCache.Virtual().Get(vReq.NamespacedName)
-		if !ok && vObj != nil {
+		vCache, pCache := r.objectCache.Virtual(), r.objectCache.Host()
+		vObjOld, _ = vCache.Get(vReq.NamespacedName)
+		pObjOld, _ = pCache.Get(pReq.NamespacedName)
+		if vObj == nil && pObj == nil {
+			if vObjOld != nil {
+				vCache.Delete(vObjOld)
+			}
+			if pObjOld != nil {
+				pCache.Delete(pObjOld)
+			}
+			return nil, nil, nil, nil, nil
+		}
+
+		// A recreated object must not inherit an old resource version or a missing
+		// peer's deletion signal. Keep the baseline of a peer that is still live.
+		vUIDChanged := uidMismatch(vObjOld, vObj)
+		pUIDChanged := uidMismatch(pObjOld, pObj)
+		if vUIDChanged || (pUIDChanged && vObj == nil && vObjOld != nil) {
+			vCache.Delete(vObjOld)
+			vObjOld = nil
+		}
+		// The old host may finish terminating after the new virtual UID was cached.
+		orphanedHost := pObj == nil && pObjOld != nil && (vUIDChanged || r.hostCacheBelongsToOtherVirtualUID(pObjOld, vObj))
+		if pUIDChanged || orphanedHost {
+			pCache.Delete(pObjOld)
+			pObjOld = nil
+		}
+
+		if vObjOld == nil && vObj != nil {
 			// for upgrading from pre-0.21 clusters we want to re-sync labels for the new objects initially once
 			// since we changed label prefixes so this is required to make sure all labels are initially synced
 			// from virtual to host correctly.
@@ -303,17 +346,16 @@ func (r *SyncController) getObjects(ctx *synccontext.SyncContext, vReq, pReq ctr
 
 			// only add to cache if it's not deleting
 			if vObj.GetDeletionTimestamp() == nil {
-				r.objectCache.Virtual().Put(vObjOld)
+				vCache.Put(vObjOld)
 			}
 		}
 
-		pObjOld, ok = r.objectCache.Host().Get(pReq.NamespacedName)
-		if !ok && pObj != nil {
+		if pObjOld == nil && pObj != nil {
+			pObjOld = pObj.DeepCopyObject().(client.Object)
 			// only add to cache if it's not deleting
 			if pObj.GetDeletionTimestamp() == nil {
-				r.objectCache.Host().Put(pObj)
+				pCache.Put(pObjOld)
 			}
-			pObjOld = pObj
 		}
 	}
 
@@ -509,14 +551,14 @@ func (r *SyncController) updateObjectCache(vObjOld, vObj, pObjOld, pObj client.O
 
 	if vObjOld != nil && vObj != nil && newerResourceVersion(vObj, vObjOld) {
 		newVObjOld, ok := r.objectCache.Virtual().Get(client.ObjectKeyFromObject(vObj))
-		if ok && newVObjOld.GetResourceVersion() == vObjOld.GetResourceVersion() {
+		if ok && !uidMismatch(newVObjOld, vObj) && newVObjOld.GetResourceVersion() == vObjOld.GetResourceVersion() {
 			r.objectCache.Virtual().Put(vObj)
 		}
 	}
 
 	if pObjOld != nil && pObj != nil && newerResourceVersion(pObj, pObjOld) {
 		newPObjOld, ok := r.objectCache.Host().Get(client.ObjectKeyFromObject(pObj))
-		if ok && newPObjOld.GetResourceVersion() == pObjOld.GetResourceVersion() {
+		if ok && !uidMismatch(newPObjOld, pObj) && newPObjOld.GetResourceVersion() == pObjOld.GetResourceVersion() {
 			r.objectCache.Host().Put(pObj)
 		}
 	}
