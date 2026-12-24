@@ -23,6 +23,9 @@ sync:
       enabled: true
       # All defines if all resources of that type should get synced or only the necessary ones that are needed.
       all: false
+      # IsolateHost keeps only vCluster labels and annotations on host config maps and
+      # syncs data only from the virtual cluster to the host. Immutable host config maps keep their data.
+      isolateHost: false
     # Secrets defines if secrets created within the virtual cluster should get synced to the host cluster.
     secrets:
       enabled: true

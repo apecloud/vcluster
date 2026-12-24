@@ -25,6 +25,7 @@ var SkipProperties = map[string]string{
 	"EnableSwitch":              "*",
 	"EnableSwitchWithTranslate": "enabled",
 	"SyncAllResource":           "enabled",
+	"SyncConfigMaps":            "enabled",
 	"DistroContainerEnabled":    "enabled",
 	"EtcdDeployService":         "*",
 	"EtcdDeployHeadlessService": "*",

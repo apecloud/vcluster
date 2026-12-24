@@ -14,6 +14,7 @@ sync:
     configMaps:
       enabled: true
       all: false
+      isolateHost: false
     secrets:
       enabled: true
       all: false
