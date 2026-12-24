@@ -64,14 +64,63 @@ func TestCacheRebase(t *testing.T) {
 			}
 			rebase.apply(&synccontext.SyncContext{})
 
-			got, ok := cache.Get(key)
+			got, rebased, ok := cache.GetWithRebased(key)
 			if tt.expected == nil {
-				assert.Assert(t, !ok, "expected no cache entry, got %v", got)
+				assert.Assert(t, !ok && !rebased, "expected no cache entry, got %v", got)
 				return
 			}
 			assert.Assert(t, ok, "expected a cache entry")
+			assert.Equal(t, rebased, tt.write)
 			assert.Equal(t, got.GetResourceVersion(), tt.expected.ResourceVersion)
 			assert.DeepEqual(t, got.(*corev1.ConfigMap).Data, tt.expected.Data)
 		})
 	}
+
+	t.Run("pod conditions only reflect changes written by the syncer", func(t *testing.T) {
+		pod := func(rv string, conditions ...corev1.PodCondition) *corev1.Pod {
+			return &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, ResourceVersion: rv},
+				Status:     corev1.PodStatus{Conditions: conditions},
+			}
+		}
+		notReady := corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionFalse}
+		ready := corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue}
+		initialized := corev1.PodCondition{Type: corev1.PodInitialized, Status: corev1.ConditionTrue}
+		added := corev1.PodCondition{Type: "example.com/Added", Status: corev1.ConditionTrue}
+		original := corev1.PodCondition{Type: "example.com/Changed", Status: corev1.ConditionFalse}
+		changed := corev1.PodCondition{Type: original.Type, Status: corev1.ConditionTrue}
+		deleted := corev1.PodCondition{Type: "example.com/Deleted", Status: corev1.ConditionTrue}
+		host := corev1.PodCondition{Type: "example.com/Host", Status: corev1.ConditionTrue}
+		hostUpdated := host
+		hostUpdated.Reason = "Rechecked"
+		hostDeleted := corev1.PodCondition{Type: "example.com/HostDeleted", Status: corev1.ConditionFalse}
+
+		cache := synccontext.NewBidirectionalObjectCache(&corev1.Pod{}, nil).Virtual()
+		cache.Put(pod("1", notReady, original, deleted, host, hostDeleted))
+		rebase := newCacheRebase(cache, pod("2", notReady, changed, added, host, hostDeleted))
+		cache.Put(pod("3", ready, changed, added, hostUpdated, initialized))
+		rebase.apply(&synccontext.SyncContext{})
+
+		got, rebased, ok := cache.GetWithRebased(key)
+		assert.Assert(t, ok && rebased)
+		assert.Equal(t, got.GetResourceVersion(), "3")
+		assert.DeepEqual(t, got.(*corev1.Pod).Status.Conditions, []corev1.PodCondition{ready, original, deleted, hostUpdated, initialized})
+	})
+
+	t.Run("first pod condition of each type wins", func(t *testing.T) {
+		ready := corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue}
+		gate := corev1.PodCondition{Type: "example.com/Gate", Status: corev1.ConditionTrue}
+		duplicate := gate
+		duplicate.Status = corev1.ConditionFalse
+		meta := metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}
+		before := &corev1.Pod{ObjectMeta: meta, Status: corev1.PodStatus{Conditions: []corev1.PodCondition{ready, ready}}}
+		cache := synccontext.NewBidirectionalObjectCache(&corev1.Pod{}, nil).Virtual()
+		cache.Put(before.DeepCopy())
+		rebase := newCacheRebase(cache, before)
+		cache.Put(&corev1.Pod{ObjectMeta: meta, Status: corev1.PodStatus{Conditions: []corev1.PodCondition{ready, gate, duplicate}}})
+		rebase.apply(&synccontext.SyncContext{})
+		got, ok := cache.Get(key)
+		assert.Assert(t, ok)
+		assert.DeepEqual(t, got.(*corev1.Pod).Status.Conditions, []corev1.PodCondition{ready, gate})
+	})
 }

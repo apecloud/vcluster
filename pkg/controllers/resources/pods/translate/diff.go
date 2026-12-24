@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/loft-sh/vcluster/pkg/mappings"
-	"github.com/loft-sh/vcluster/pkg/patcher"
 	"github.com/loft-sh/vcluster/pkg/syncer/synccontext"
 	"github.com/loft-sh/vcluster/pkg/util/translate"
 	appsv1 "k8s.io/api/apps/v1"
@@ -20,17 +19,17 @@ import (
 )
 
 func (t *translator) Diff(ctx *synccontext.SyncContext, event *synccontext.SyncEvent[*corev1.Pod]) error {
-	// sync conditions
-	event.Virtual.Status.Conditions, event.Host.Status.Conditions = patcher.CopyBidirectional(
-		event.VirtualOld.Status.Conditions,
-		event.Virtual.Status.Conditions,
-		event.HostOld.Status.Conditions,
-		event.Host.Status.Conditions,
-	)
-
-	// has status changed?
+	// Metadata translation also needs both old objects. Keep these defaults local.
+	metaEvent := *event
+	if metaEvent.VirtualOld == nil {
+		metaEvent.VirtualOld = &corev1.Pod{}
+	}
+	if metaEvent.HostOld == nil {
+		metaEvent.HostOld = &corev1.Pod{}
+	}
 	vPod := event.Virtual
 	pPod := event.Host
+	pPod.Status.Conditions = syncPodConditions(metaEvent.VirtualOld.Status.Conditions, vPod.Status.Conditions, pPod.Status.Conditions)
 
 	// We have to reset the QOSClass to the original value, otherwise we might get an error
 	// that the field is immutable
@@ -56,7 +55,7 @@ func (t *translator) Diff(ctx *synccontext.SyncContext, event *synccontext.SyncE
 
 	// bi-directionally sync labels & annotations
 	event.Virtual.Annotations, event.Host.Annotations = translate.AnnotationsBidirectionalUpdate(
-		event,
+		&metaEvent,
 		GetExcludedAnnotations(pPod)...,
 	)
 
@@ -69,7 +68,7 @@ func (t *translator) Diff(ctx *synccontext.SyncContext, event *synccontext.SyncE
 		return key, value
 	}
 	event.Virtual.Labels, event.Host.Labels = translate.LabelsBidirectionalUpdateFunction(
-		event,
+		&metaEvent,
 		excludeLabelsFn,
 		excludeLabelsFn,
 	)
@@ -79,6 +78,9 @@ func (t *translator) Diff(ctx *synccontext.SyncContext, event *synccontext.SyncE
 		if strings.HasPrefix(key, translate.NamespaceLabelPrefix) {
 			delete(event.Host.Labels, key)
 		}
+	}
+	if event.Host.Labels == nil && len(vNamespace.Labels) > 0 {
+		event.Host.Labels = make(map[string]string)
 	}
 	for k, v := range vNamespace.GetLabels() {
 		event.Host.Labels[translate.HostLabelNamespace(k)] = v
@@ -101,6 +103,70 @@ func (t *translator) Diff(ctx *synccontext.SyncContext, event *synccontext.SyncE
 	}
 
 	return nil
+}
+
+// Built-in PodConditionTypes verified against k8s.io/api v0.36.0.
+func isBuiltInPodConditionType(t corev1.PodConditionType) bool {
+	switch t {
+	case corev1.PodScheduled, corev1.PodReadyToStartContainers, corev1.PodInitialized,
+		corev1.PodReady, corev1.ContainersReady, corev1.DisruptionTarget,
+		corev1.PodResizePending, corev1.PodResizeInProgress, corev1.AllContainersRestarting:
+		return true
+	default:
+		return false
+	}
+}
+
+func indexPodConditions(conditions []corev1.PodCondition) map[corev1.PodConditionType]*corev1.PodCondition {
+	index := make(map[corev1.PodConditionType]*corev1.PodCondition, len(conditions))
+	for i := range conditions {
+		c := &conditions[i]
+		if index[c.Type] == nil {
+			index[c.Type] = c
+		}
+	}
+	return index
+}
+
+func syncPodConditions(vOld, vNew, pNew []corev1.PodCondition) []corev1.PodCondition {
+	old, current := indexPodConditions(vOld), indexPodConditions(vNew)
+	podConditionChanged := func(t corev1.PodConditionType) bool {
+		return !apiequality.Semantic.DeepEqual(old[t], current[t])
+	}
+	seen := make(map[corev1.PodConditionType]bool)
+	merged := make([]corev1.PodCondition, 0, len(pNew))
+	// Preserve host order and all built-ins, including the host's PodScheduled after a virtual Bind.
+	for _, c := range pNew {
+		if isBuiltInPodConditionType(c.Type) {
+			merged = append(merged, c)
+			continue
+		}
+		if seen[c.Type] {
+			continue
+		}
+		seen[c.Type] = true
+		if podConditionChanged(c.Type) {
+			if current[c.Type] == nil {
+				continue // deleted on the virtual side
+			}
+			c = *current[c.Type]
+		}
+		merged = append(merged, c)
+	}
+	// An unchanged virtual condition missing on the host was deleted there.
+	for _, c := range vNew {
+		if isBuiltInPodConditionType(c.Type) || seen[c.Type] {
+			continue
+		}
+		seen[c.Type] = true
+		if podConditionChanged(c.Type) {
+			merged = append(merged, c)
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	return merged
 }
 
 func GetExcludedAnnotations(pPod *corev1.Pod) []string {

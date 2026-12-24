@@ -8,6 +8,8 @@ import (
 	"github.com/loft-sh/vcluster/pkg/syncer/synccontext"
 	"github.com/loft-sh/vcluster/pkg/util/clienthelper"
 	"github.com/loft-sh/vcluster/pkg/util/patch"
+	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -154,11 +156,59 @@ func (r *cacheRebase) apply(ctx *synccontext.SyncContext) {
 		ctx.Log.Errorf("rebase object cache entry %s: %v", r.key.String(), err)
 		return
 	}
+	rebasePodConditions(r.cached, r.before, written, rebased)
 
 	// keep the written resource version, so the next sync waits until the informer has
 	// seen the write
 	rebased.SetResourceVersion(written.GetResourceVersion())
-	r.cache.Put(rebased)
+	r.cache.PutRebased(rebased)
+}
+
+// A JSON merge patch replaces the entire conditions array. Replay just the types
+// changed by this write, leaving local edits visible to the next sync.
+func rebasePodConditions(cached, before, written, rebased client.Object) {
+	pod, ok := cached.(*corev1.Pod)
+	if !ok {
+		return
+	}
+
+	index := func(conditions []corev1.PodCondition) map[corev1.PodConditionType]*corev1.PodCondition {
+		byType := make(map[corev1.PodConditionType]*corev1.PodCondition, len(conditions))
+		for i := range conditions {
+			c := &conditions[i]
+			if byType[c.Type] == nil {
+				byType[c.Type] = c
+			}
+		}
+		return byType
+	}
+	writtenConditions := written.(*corev1.Pod).Status.Conditions
+	old, current := index(before.(*corev1.Pod).Status.Conditions), index(writtenConditions)
+	seen := make(map[corev1.PodConditionType]bool)
+	var conditions []corev1.PodCondition
+	for _, c := range pod.Status.Conditions {
+		if seen[c.Type] {
+			continue
+		}
+		seen[c.Type] = true
+		if !apiequality.Semantic.DeepEqual(old[c.Type], current[c.Type]) {
+			if current[c.Type] == nil {
+				continue
+			}
+			c = *current[c.Type]
+		}
+		conditions = append(conditions, c)
+	}
+	for _, c := range writtenConditions {
+		if seen[c.Type] {
+			continue
+		}
+		seen[c.Type] = true
+		if !apiequality.Semantic.DeepEqual(old[c.Type], current[c.Type]) {
+			conditions = append(conditions, c)
+		}
+	}
+	rebased.(*corev1.Pod).Status.Conditions = conditions
 }
 
 // Patcher is a utility for ensuring the proper patching of objects.
