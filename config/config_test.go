@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	yamlv3 "gopkg.in/yaml.v3"
 	"gotest.tools/assert"
 	"gotest.tools/assert/cmp"
-	yamlv3 "gopkg.in/yaml.v3"
 	"sigs.k8s.io/yaml"
 )
 
@@ -44,6 +44,31 @@ func TestConfig_Diff(t *testing.T) {
 			assert.Equal(t, tt.expected, strings.TrimSpace(expectedConfig))
 		})
 	}
+}
+
+func TestConfig_ConfigMapIsolation(t *testing.T) {
+	defaults, err := NewDefaultConfig()
+	assert.NilError(t, err)
+	assert.Equal(t, defaults.Sync.ToHost.ConfigMaps.IsolateHost, false)
+
+	target, err := NewDefaultConfig()
+	assert.NilError(t, err)
+	assert.NilError(t, target.UnmarshalYAMLStrict([]byte(`sync:
+  toHost:
+    configMaps:
+      isolateHost: true`)))
+	assert.Equal(t, target.Sync.ToHost.ConfigMaps.IsolateHost, true)
+
+	diff, err := Diff(defaults, target)
+	assert.NilError(t, err)
+	assert.NilError(t, defaults.UnmarshalYAMLStrict([]byte(diff)))
+	assert.DeepEqual(t, defaults, target)
+
+	err = target.UnmarshalYAMLStrict([]byte(`sync:
+  toHost:
+    secrets:
+      isolateHost: true`))
+	assert.ErrorContains(t, err, `unknown field "isolateHost"`)
 }
 
 func TestConfig_UnmarshalYAMLStrict(t *testing.T) {

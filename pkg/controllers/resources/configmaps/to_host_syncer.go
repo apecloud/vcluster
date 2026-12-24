@@ -1,7 +1,9 @@
 package configmaps
 
 import (
+	"bytes"
 	"fmt"
+	"maps"
 
 	"github.com/loft-sh/vcluster/pkg/constants"
 	"github.com/loft-sh/vcluster/pkg/mappings"
@@ -13,6 +15,7 @@ import (
 	syncertypes "github.com/loft-sh/vcluster/pkg/syncer/types"
 	"github.com/loft-sh/vcluster/pkg/util/translate"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/client-go/util/workqueue"
@@ -28,9 +31,8 @@ func New(ctx *synccontext.RegisterContext) (syncertypes.Object, error) {
 		return nil, err
 	}
 
-	// only add importer if all configmaps should get synced
 	importer := syncer.NewNoopImporter()
-	if ctx.Config.Sync.ToHost.ConfigMaps.All {
+	if ctx.Config.Sync.ToHost.ConfigMaps.All && !ctx.Config.Sync.ToHost.ConfigMaps.IsolateHost {
 		importer = pro.NewImporter(mapper)
 	}
 
@@ -77,7 +79,16 @@ func (s *configMapSyncer) SyncToHost(ctx *synccontext.SyncContext, event *syncco
 		return patcher.DeleteVirtualObject(ctx, event.Virtual, event.HostOld, "host object was deleted")
 	}
 
-	pObj := translate.HostMetadata(event.Virtual, s.VirtualToHost(ctx, types.NamespacedName{Name: event.Virtual.Name, Namespace: event.Virtual.Namespace}, event.Virtual))
+	pName := s.VirtualToHost(ctx, client.ObjectKeyFromObject(event.Virtual), event.Virtual)
+	var pObj *corev1.ConfigMap
+	if ctx.Config.Sync.ToHost.ConfigMaps.IsolateHost {
+		pObj = translate.CopyObjectWithName(event.Virtual, pName, true)
+		pObj.SetAnnotations(isolatedHostAnnotations(event.Virtual, pObj))
+		pObj.SetLabels(isolatedHostLabels(event.Virtual, nil))
+	} else {
+		pObj = translate.HostMetadata(event.Virtual, pName)
+	}
+
 	err := pro.ApplyPatchesHostObject(ctx, nil, pObj, event.Virtual, ctx.Config.Sync.ToHost.ConfigMaps.Patches, false)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -89,6 +100,9 @@ func (s *configMapSyncer) SyncToHost(ctx *synccontext.SyncContext, event *syncco
 func (s *configMapSyncer) SyncToVirtual(ctx *synccontext.SyncContext, event *synccontext.SyncToVirtualEvent[*corev1.ConfigMap]) (_ ctrl.Result, retErr error) {
 	if event.VirtualOld != nil || translate.ShouldDeleteHostObject(event.Host) {
 		return patcher.DeleteHostObject(ctx, event.Host, event.VirtualOld, "virtual object was deleted")
+	}
+	if ctx.Config.Sync.ToHost.ConfigMaps.IsolateHost {
+		return ctrl.Result{}, nil
 	}
 
 	vObj := translate.VirtualMetadata(event.Host, s.HostToVirtual(ctx, types.NamespacedName{Name: event.Host.Name, Namespace: event.Host.Namespace}, event.Host))
@@ -134,6 +148,16 @@ func (s *configMapSyncer) Sync(ctx *synccontext.SyncContext, event *synccontext.
 		}
 	}()
 
+	if ctx.Config.Sync.ToHost.ConfigMaps.IsolateHost {
+		event.Host.Annotations = isolatedHostAnnotations(event.Virtual, event.Host)
+		event.Host.Labels = isolatedHostLabels(event.Virtual, event.Host)
+		if event.Host.Immutable == nil || !*event.Host.Immutable {
+			event.Host.Data = maps.Clone(event.Virtual.Data)
+			event.Host.BinaryData = cloneBinaryData(event.Virtual.BinaryData)
+		}
+		return ctrl.Result{}, nil
+	}
+
 	// bi-directional sync of annotations and labels
 	event.Virtual.Annotations, event.Host.Annotations = translate.AnnotationsBidirectionalUpdate(event)
 	event.Virtual.Labels, event.Host.Labels = translate.LabelsBidirectionalUpdate(event)
@@ -149,6 +173,39 @@ func (s *configMapSyncer) Sync(ctx *synccontext.SyncContext, event *synccontext.
 	}
 
 	return ctrl.Result{}, nil
+}
+
+func isolatedHostLabels(vObj, pObj *corev1.ConfigMap) map[string]string {
+	var pLabels map[string]string
+	if pObj != nil {
+		pLabels = pObj.GetLabels()
+	}
+	return translate.HostLabelsMap(map[string]string{}, pLabels, vObj.Namespace, true)
+}
+
+// Translate only the object identities so neither side contributes application annotations.
+func isolatedHostAnnotations(vObj, pObj *corev1.ConfigMap) map[string]string {
+	vMeta := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: vObj.Name, Namespace: vObj.Namespace, UID: vObj.UID,
+	}}
+	var pMeta client.Object
+	if pObj != nil {
+		pMeta = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+			Name: pObj.Name, Namespace: pObj.Namespace,
+		}}
+	}
+	return translate.HostAnnotations(vMeta, pMeta)
+}
+
+func cloneBinaryData(src map[string][]byte) map[string][]byte {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string][]byte, len(src))
+	for k, v := range src {
+		dst[k] = bytes.Clone(v)
+	}
+	return dst
 }
 
 func (s *configMapSyncer) isConfigMapUsed(ctx *synccontext.SyncContext, vObj *corev1.ConfigMap) bool {

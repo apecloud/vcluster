@@ -5059,6 +5059,31 @@
       "additionalProperties": false,
       "type": "object"
     },
+    "SyncConfigMaps": {
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Enabled defines if config map syncing should be enabled."
+        },
+        "all": {
+          "type": "boolean",
+          "description": "All defines if all resources of that type should get synced or only the necessary ones that are needed."
+        },
+        "isolateHost": {
+          "type": "boolean",
+          "description": "IsolateHost keeps only vCluster labels and annotations on host config maps and\nsyncs data only from the virtual cluster to the host. Immutable host config maps keep their data."
+        },
+        "patches": {
+          "items": {
+            "$ref": "#/$defs/TranslatePatch"
+          },
+          "type": "array",
+          "description": "Patches patch the resource according to the provided specification."
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
     "SyncFromHost": {
       "properties": {
         "nodes": {
@@ -5348,7 +5373,7 @@
           "description": "Secrets defines if secrets created within the virtual cluster should get synced to the host cluster."
         },
         "configMaps": {
-          "$ref": "#/$defs/SyncAllResource",
+          "$ref": "#/$defs/SyncConfigMaps",
           "description": "ConfigMaps defines if config maps created within the virtual cluster should get synced to the host cluster."
         },
         "ingresses": {

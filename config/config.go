@@ -1230,7 +1230,7 @@ type SyncToHost struct {
 	Secrets SyncAllResource `json:"secrets,omitempty"`
 
 	// ConfigMaps defines if config maps created within the virtual cluster should get synced to the host cluster.
-	ConfigMaps SyncAllResource `json:"configMaps,omitempty"`
+	ConfigMaps SyncConfigMaps `json:"configMaps,omitempty"`
 
 	// Ingresses defines if ingresses created within the virtual cluster should get synced to the host cluster.
 	Ingresses EnableSwitchWithPatches `json:"ingresses,omitempty"`
@@ -1598,6 +1598,21 @@ type SyncAllResource struct {
 
 	// All defines if all resources of that type should get synced or only the necessary ones that are needed.
 	All bool `json:"all,omitempty"`
+
+	// Patches patch the resource according to the provided specification.
+	Patches []TranslatePatch `json:"patches,omitempty"`
+}
+
+type SyncConfigMaps struct {
+	// Enabled defines if config map syncing should be enabled.
+	Enabled bool `json:"enabled,omitempty"`
+
+	// All defines if all resources of that type should get synced or only the necessary ones that are needed.
+	All bool `json:"all,omitempty"`
+
+	// IsolateHost keeps only vCluster labels and annotations on host config maps and
+	// syncs data only from the virtual cluster to the host. Immutable host config maps keep their data.
+	IsolateHost bool `json:"isolateHost,omitempty"`
 
 	// Patches patch the resource according to the provided specification.
 	Patches []TranslatePatch `json:"patches,omitempty"`
