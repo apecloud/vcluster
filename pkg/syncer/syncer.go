@@ -549,19 +549,22 @@ func (r *SyncController) updateObjectCache(vObjOld, vObj, pObjOld, pObj client.O
 		return
 	}
 
-	if vObjOld != nil && vObj != nil && newerResourceVersion(vObj, vObjOld) {
-		newVObjOld, ok := r.objectCache.Virtual().Get(client.ObjectKeyFromObject(vObj))
-		if ok && !uidMismatch(newVObjOld, vObj) && newVObjOld.GetResourceVersion() == vObjOld.GetResourceVersion() {
-			r.objectCache.Virtual().Put(vObj)
+	update := func(cache *synccontext.ObjectCache, old, obj client.Object) {
+		if old == nil || obj == nil {
+			return
+		}
+		current, rebased, ok := cache.GetWithRebased(client.ObjectKeyFromObject(obj))
+		if !ok || uidMismatch(current, obj) || current.GetResourceVersion() != old.GetResourceVersion() {
+			return
+		}
+		// A successful retry may write only the peer. Retire this side's
+		// partial baseline even if its resource version did not change.
+		if newerResourceVersion(obj, old) || (rebased && obj.GetResourceVersion() == old.GetResourceVersion()) {
+			cache.Put(obj)
 		}
 	}
-
-	if pObjOld != nil && pObj != nil && newerResourceVersion(pObj, pObjOld) {
-		newPObjOld, ok := r.objectCache.Host().Get(client.ObjectKeyFromObject(pObj))
-		if ok && !uidMismatch(newPObjOld, pObj) && newPObjOld.GetResourceVersion() == pObjOld.GetResourceVersion() {
-			r.objectCache.Host().Put(pObj)
-		}
-	}
+	update(r.objectCache.Virtual(), vObjOld, vObj)
+	update(r.objectCache.Host(), pObjOld, pObj)
 }
 
 func (r *SyncController) setHostRequest(vReq, pReq reconcile.Request) {

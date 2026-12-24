@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"gotest.tools/assert"
+	"gotest.tools/assert/cmp"
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -13,19 +14,27 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	translatepods "github.com/loft-sh/vcluster/pkg/controllers/resources/pods/translate"
+	"github.com/loft-sh/vcluster/pkg/syncer"
 	"github.com/loft-sh/vcluster/pkg/syncer/synccontext"
 	syncertesting "github.com/loft-sh/vcluster/pkg/syncer/testing"
 	testingutil "github.com/loft-sh/vcluster/pkg/util/testing"
+	"github.com/loft-sh/vcluster/pkg/util/translate"
 )
 
-const doneCondition corev1.PodConditionType = "example.com/Done"
+const (
+	doneCondition corev1.PodConditionType = "example.com/Done"
+	gateCondition corev1.PodConditionType = "example.com/Gate"
+)
 
 // conflictFixture is a virtual and host pod that were last synced successfully, with the
 // object cache holding that state.
 type conflictFixture struct {
 	t       *testing.T
+	regCtx  *synccontext.RegisterContext
 	syncCtx *synccontext.SyncContext
 	syncer  *podSyncer
 	vClient client.Client
@@ -36,8 +45,11 @@ type conflictFixture struct {
 
 func newConflictFixture(t *testing.T) *conflictFixture {
 	vPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default", Labels: map[string]string{}},
-		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c1", Image: "nginx"}}},
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default", UID: "virtual", Labels: map[string]string{}},
+		Spec: corev1.PodSpec{
+			Containers:     []corev1.Container{{Name: "c1", Image: "nginx"}},
+			ReadinessGates: []corev1.PodReadinessGate{{ConditionType: doneCondition}, {ConditionType: gateCondition}},
+		},
 		Status: corev1.PodStatus{
 			Phase:    corev1.PodPending,
 			QOSClass: corev1.PodQOSBestEffort,
@@ -47,10 +59,9 @@ func newConflictFixture(t *testing.T) *conflictFixture {
 			},
 		},
 	}
-	pPod := vPod.DeepCopy()
-	pPod.Name = "test-pod-x-default-x-suffix"
-	pPod.Namespace = testingutil.DefaultTestTargetNamespace
-	pPod.Annotations = map[string]string{}
+	pKey := translate.NewSingleNamespaceTranslator(testingutil.DefaultTestTargetNamespace).HostName(nil, vPod.Name, vPod.Namespace)
+	pPod := translate.HostMetadata(vPod, pKey)
+	pPod.UID = "host"
 
 	test := syncertesting.SyncTest{
 		InitialVirtualState:  []runtime.Object{&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}, vPod.DeepCopy()},
@@ -62,12 +73,13 @@ func newConflictFixture(t *testing.T) *conflictFixture {
 
 	f := &conflictFixture{
 		t:       t,
+		regCtx:  registerContext,
 		syncCtx: syncCtx,
 		syncer:  s.(*podSyncer),
 		vClient: vClient,
 		pClient: pClient,
 		vKey:    types.NamespacedName{Name: vPod.Name, Namespace: vPod.Namespace},
-		pKey:    types.NamespacedName{Name: pPod.Name, Namespace: pPod.Namespace},
+		pKey:    pKey,
 	}
 	syncCtx.ObjectCache.Virtual().Put(f.virtual())
 	syncCtx.ObjectCache.Host().Put(f.host())
@@ -159,7 +171,7 @@ func TestSyncConcurrentConditionsAfterHostConflict(t *testing.T) {
 	containers := corev1.PodCondition{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}
 	pending := corev1.PodCondition{Type: doneCondition, Status: corev1.ConditionFalse, Reason: "InProgress"}
 	done := corev1.PodCondition{Type: doneCondition, Status: corev1.ConditionTrue, Reason: "Done"}
-	gate := corev1.PodCondition{Type: "example.com/Gate", Status: corev1.ConditionTrue}
+	gate := corev1.PodCondition{Type: gateCondition, Status: corev1.ConditionTrue}
 	hostConditions := []corev1.PodCondition{ready, pending, initialized, containers}
 	for _, tc := range []struct {
 		name          string
@@ -200,6 +212,94 @@ func TestSyncConcurrentConditionsAfterHostConflict(t *testing.T) {
 	}
 }
 
+// Change only host metadata after the controller read the pod. The status write
+// conflicts, but retrying does not require another write to the virtual pod.
+type hostAnnotationConflict struct {
+	translatepods.Translator
+	virtualCache *synccontext.ObjectCache
+}
+
+func (c *hostAnnotationConflict) Diff(ctx *synccontext.SyncContext, event *synccontext.SyncEvent[*corev1.Pod]) error {
+	c.virtualCache = ctx.ObjectCache.Virtual()
+	latest := event.Host.DeepCopy()
+	latest.Annotations[translatepods.ClusterAutoScalerAnnotation] = "true"
+	if err := ctx.HostClient.Update(ctx, latest); err != nil {
+		return err
+	}
+	return c.Translator.Diff(ctx, event)
+}
+
+func TestReconcilePodConditionsAfterHostConflict(t *testing.T) {
+	ready := corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue}
+	pending := corev1.PodCondition{Type: doneCondition, Status: corev1.ConditionFalse, Reason: "InProgress"}
+	done := corev1.PodCondition{Type: doneCondition, Status: corev1.ConditionTrue, Reason: "Done"}
+	gate := corev1.PodCondition{Type: gateCondition, Status: corev1.ConditionTrue}
+	changedGate := corev1.PodCondition{Type: gateCondition, Status: corev1.ConditionFalse}
+	for _, tc := range []struct {
+		name              string
+		virtual, nextHost []corev1.PodCondition
+	}{
+		{"update", []corev1.PodCondition{done}, []corev1.PodCondition{ready}},
+		{"add", []corev1.PodCondition{pending, gate}, []corev1.PodCondition{ready, pending, changedGate}},
+		{"delete", nil, []corev1.PodCondition{ready, done}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newConflictFixture(t)
+			controller, err := syncer.NewSyncController(f.regCtx, f.syncer)
+			assert.NilError(t, err)
+			req := ctrl.Request{NamespacedName: f.vKey}
+			reconcile := func() {
+				t.Helper()
+				result, err := controller.Reconcile(t.Context(), req)
+				assert.NilError(t, err)
+				assert.Equal(t, result, ctrl.Result{})
+			}
+			reconcile() // Establish the controller's cache and host metadata.
+
+			v, p := f.virtual(), f.host()
+			v.Status.Conditions = append(v.Status.Conditions[:1], tc.virtual...)
+			f.updateStatus(f.vClient, v)
+			setCondition(p, ready)
+			f.updateStatus(f.pClient, p)
+			want := append([]corev1.PodCondition{ready}, tc.virtual...)
+
+			conflict := &hostAnnotationConflict{Translator: f.syncer.podTranslator}
+			f.syncer.podTranslator = conflict
+			_, err = controller.Reconcile(t.Context(), req)
+			f.syncer.podTranslator = conflict.Translator
+			assertHostConflict(t, err, "update object status")
+			written := f.virtual()
+			assert.Assert(t, written.ResourceVersion != v.ResourceVersion)
+			assert.DeepEqual(t, written.Status.Conditions, want)
+			assert.DeepEqual(t, f.host().Status.Conditions, p.Status.Conditions)
+			cached, rebased, ok := conflict.virtualCache.GetWithRebased(f.vKey)
+			assert.Assert(t, ok && rebased)
+			assert.Equal(t, cached.GetResourceVersion(), written.ResourceVersion)
+			assert.DeepEqual(t, cached.(*corev1.Pod).Status.Conditions, p.Status.Conditions)
+
+			// Only the host needs a write. The virtual baseline must still advance.
+			reconcile()
+			assert.Equal(t, f.virtual().ResourceVersion, written.ResourceVersion)
+			assert.DeepEqual(t, f.host().Status.Conditions, want)
+			cached, rebased, ok = conflict.virtualCache.GetWithRebased(f.vKey)
+			assert.Assert(t, ok)
+			assert.Check(t, !rebased)
+			assert.Equal(t, cached.GetResourceVersion(), written.ResourceVersion)
+			assert.Check(t, cmp.DeepEqual(cached.(*corev1.Pod).Status.Conditions, want))
+
+			// The next host edit must reach the virtual pod without being undone.
+			p = f.host()
+			p.Status.Conditions = tc.nextHost
+			f.updateStatus(f.pClient, p)
+			reconcile()
+			assert.Check(t, cmp.DeepEqual(f.virtual().Status.Conditions, tc.nextHost))
+			host := f.host()
+			assert.Check(t, cmp.DeepEqual(host.Status.Conditions, tc.nextHost))
+			assert.Equal(t, host.ResourceVersion, p.ResourceVersion)
+		})
+	}
+}
+
 func TestSyncDoesNotRestoreTransientHostGateAfterConflict(t *testing.T) {
 	f := newConflictFixture(t)
 	assert.NilError(t, f.sync(f.host(), f.virtual()))
@@ -210,7 +310,7 @@ func TestSyncDoesNotRestoreTransientHostGateAfterConflict(t *testing.T) {
 	// The host removes the gate before the virtual label can be written.
 	original := f.host()
 	seen := original.DeepCopy()
-	gate := corev1.PodCondition{Type: "example.com/Gate", Status: corev1.ConditionTrue}
+	gate := corev1.PodCondition{Type: gateCondition, Status: corev1.ConditionTrue}
 	setCondition(seen, gate)
 	f.updateStatus(f.pClient, seen)
 	latest := seen.DeepCopy()

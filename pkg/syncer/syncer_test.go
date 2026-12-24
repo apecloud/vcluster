@@ -827,3 +827,56 @@ func TestReconcileRecreatedPods(t *testing.T) {
 		assert.Assert(t, gotV == v && gotP == p)
 	})
 }
+
+func TestUpdateObjectCache(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		cachedRV, objRV             string
+		rebased, newUID, wantUpdate bool
+	}{
+		{name: "same version after rebase", cachedRV: "10", objRV: "10", rebased: true, wantUpdate: true},
+		{name: "same version without rebase", cachedRV: "10", objRV: "10"},
+		{name: "newer object", cachedRV: "10", objRV: "11", wantUpdate: true},
+		{name: "newer object after rebase", cachedRV: "10", objRV: "11", rebased: true, wantUpdate: true},
+		{name: "older object after rebase", cachedRV: "10", objRV: "9", rebased: true},
+		{name: "cache advanced during retry", cachedRV: "11", objRV: "10", rebased: true},
+		{name: "cache advanced past newer object", cachedRV: "12", objRV: "11"},
+		{name: "UID changed during retry", cachedRV: "10", objRV: "10", rebased: true, newUID: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := synccontext.NewBidirectionalObjectCache(&corev1.Pod{}, nil)
+			r := &SyncController{objectCache: cache}
+			setup := func(side *synccontext.ObjectCache, name string) (old, obj, cached *corev1.Pod) {
+				old = &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name), ResourceVersion: "10"}}
+				obj, cached = old.DeepCopy(), old.DeepCopy()
+				obj.ResourceVersion, cached.ResourceVersion = tc.objRV, tc.cachedRV
+				if tc.newUID {
+					cached.UID = "replacement"
+				}
+				if tc.rebased {
+					side.PutRebased(cached)
+				} else {
+					side.Put(cached)
+				}
+				return old, obj, cached
+			}
+			check := func(side *synccontext.ObjectCache, obj, cached *corev1.Pod) {
+				t.Helper()
+				got, rebased, ok := side.GetWithRebased(client.ObjectKeyFromObject(obj))
+				assert.Assert(t, ok)
+				if tc.wantUpdate {
+					assert.Assert(t, got == obj && !rebased)
+				} else {
+					assert.Assert(t, got == cached)
+					assert.Equal(t, rebased, tc.rebased)
+				}
+			}
+
+			oldV, v, cachedV := setup(cache.Virtual(), "virtual")
+			oldP, p, cachedP := setup(cache.Host(), "host")
+			r.updateObjectCache(oldV, v, oldP, p)
+			check(cache.Virtual(), v, cachedV)
+			check(cache.Host(), p, cachedP)
+		})
+	}
+}

@@ -64,12 +64,13 @@ func TestCacheRebase(t *testing.T) {
 			}
 			rebase.apply(&synccontext.SyncContext{})
 
-			got, ok := cache.Get(key)
+			got, rebased, ok := cache.GetWithRebased(key)
 			if tt.expected == nil {
-				assert.Assert(t, !ok, "expected no cache entry, got %v", got)
+				assert.Assert(t, !ok && !rebased, "expected no cache entry, got %v", got)
 				return
 			}
 			assert.Assert(t, ok, "expected a cache entry")
+			assert.Equal(t, rebased, tt.write)
 			assert.Equal(t, got.GetResourceVersion(), tt.expected.ResourceVersion)
 			assert.DeepEqual(t, got.(*corev1.ConfigMap).Data, tt.expected.Data)
 		})
@@ -100,8 +101,8 @@ func TestCacheRebase(t *testing.T) {
 		cache.Put(pod("3", ready, changed, added, hostUpdated, initialized))
 		rebase.apply(&synccontext.SyncContext{})
 
-		got, ok := cache.Get(key)
-		assert.Assert(t, ok)
+		got, rebased, ok := cache.GetWithRebased(key)
+		assert.Assert(t, ok && rebased)
 		assert.Equal(t, got.GetResourceVersion(), "3")
 		assert.DeepEqual(t, got.(*corev1.Pod).Status.Conditions, []corev1.PodCondition{ready, original, deleted, hostUpdated, initialized})
 	})

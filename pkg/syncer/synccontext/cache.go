@@ -60,7 +60,7 @@ func (o *BidirectionalObjectCache) gc(ctx *RegisterContext, gvk schema.GroupVers
 		mapPeer func(*SyncContext, types.NamespacedName, client.Object) types.NamespacedName) {
 		cache.cache.Range(func(key, val any) bool {
 			name := key.(types.NamespacedName)
-			state := o.checkCachedObject(ctx, localClient, name, val.(client.Object))
+			state := o.checkCachedObject(ctx, localClient, name, val.(*cacheEntry))
 			if state == cacheKeep {
 				return true
 			}
@@ -70,10 +70,10 @@ func (o *BidirectionalObjectCache) gc(ctx *RegisterContext, gvk schema.GroupVers
 				return true
 			}
 			peerName := mapPeer(syncCtx, name, nil)
-			var peerObj client.Object
+			var peerEntry *cacheEntry
 			if peerName.Name != "" {
-				peerObj, _ = peer.Get(peerName)
-				if o.checkCachedObject(ctx, peerClient, peerName, peerObj) != cacheNotFound {
+				peerEntry = peer.getEntry(peerName)
+				if o.checkCachedObject(ctx, peerClient, peerName, peerEntry) != cacheNotFound {
 					// Preserve ordinary single-sided deletions for the syncer.
 					return true
 				}
@@ -82,8 +82,8 @@ func (o *BidirectionalObjectCache) gc(ctx *RegisterContext, gvk schema.GroupVers
 			if state == cacheNotFound && !cache.cache.CompareAndDelete(key, val) {
 				return true
 			}
-			if peerObj != nil {
-				peer.cache.CompareAndDelete(peerName, peerObj)
+			if peerEntry != nil {
+				peer.cache.CompareAndDelete(peerName, peerEntry)
 			}
 			klog.FromContext(ctx).V(1).Info("Delete from object cache", "gvk", gvk.String(), "key", name.String())
 			return true
@@ -101,7 +101,7 @@ const (
 	cacheUIDMismatch
 )
 
-func (o *BidirectionalObjectCache) checkCachedObject(ctx context.Context, kubeClient client.Client, key types.NamespacedName, cached client.Object) cacheState {
+func (o *BidirectionalObjectCache) checkCachedObject(ctx context.Context, kubeClient client.Client, key types.NamespacedName, cached *cacheEntry) cacheState {
 	obj := o.obj.DeepCopyObject().(client.Object)
 	err := kubeClient.Get(ctx, key, obj)
 	if kerrors.IsNotFound(err) {
@@ -111,7 +111,7 @@ func (o *BidirectionalObjectCache) checkCachedObject(ctx context.Context, kubeCl
 		klog.FromContext(ctx).Error(err, "error getting object in object cache garbage collection")
 		return cacheKeep
 	}
-	if cached != nil && cached.GetUID() != "" && obj.GetUID() != "" && cached.GetUID() != obj.GetUID() {
+	if cached != nil && cached.obj.GetUID() != "" && obj.GetUID() != "" && cached.obj.GetUID() != obj.GetUID() {
 		return cacheUIDMismatch
 	}
 	return cacheKeep
@@ -127,26 +127,44 @@ type ObjectCache struct {
 	cache sync.Map
 }
 
+// Each write stores a new pointer so GC can compare and delete the exact entry it checked.
+type cacheEntry struct {
+	obj     client.Object
+	rebased bool
+}
+
 func (o *ObjectCache) Delete(obj client.Object) {
-	o.cache.Delete(types.NamespacedName{
-		Namespace: obj.GetNamespace(),
-		Name:      obj.GetName(),
-	})
+	o.cache.Delete(client.ObjectKeyFromObject(obj))
 }
 
 func (o *ObjectCache) Put(obj client.Object) {
-	o.cache.Store(types.NamespacedName{
-		Namespace: obj.GetNamespace(),
-		Name:      obj.GetName(),
-	}, obj)
+	o.cache.Store(client.ObjectKeyFromObject(obj), &cacheEntry{obj: obj})
+}
+
+// PutRebased records a partial sync whose baseline can differ from the object
+// at the same resource version until the retry succeeds.
+func (o *ObjectCache) PutRebased(obj client.Object) {
+	o.cache.Store(client.ObjectKeyFromObject(obj), &cacheEntry{obj: obj, rebased: true})
 }
 
 func (o *ObjectCache) Get(key types.NamespacedName) (client.Object, bool) {
-	val, ok := o.cache.Load(key)
-	if ok {
-		return val.(client.Object), ok
-	}
+	obj, _, ok := o.GetWithRebased(key)
+	return obj, ok
+}
 
-	var d client.Object
-	return d, false
+// GetWithRebased reads the object and its rebase flag from the same cache entry.
+func (o *ObjectCache) GetWithRebased(key types.NamespacedName) (obj client.Object, rebased, ok bool) {
+	entry := o.getEntry(key)
+	if entry == nil {
+		return nil, false, false
+	}
+	return entry.obj, entry.rebased, true
+}
+
+func (o *ObjectCache) getEntry(key types.NamespacedName) *cacheEntry {
+	val, ok := o.cache.Load(key)
+	if !ok {
+		return nil
+	}
+	return val.(*cacheEntry)
 }

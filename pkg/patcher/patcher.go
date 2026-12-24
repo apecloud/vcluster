@@ -161,7 +161,7 @@ func (r *cacheRebase) apply(ctx *synccontext.SyncContext) {
 	// keep the written resource version, so the next sync waits until the informer has
 	// seen the write
 	rebased.SetResourceVersion(written.GetResourceVersion())
-	r.cache.Put(rebased)
+	r.cache.PutRebased(rebased)
 }
 
 // A JSON merge patch replaces the entire conditions array. Replay just the types
