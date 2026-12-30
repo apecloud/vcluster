@@ -509,6 +509,27 @@ func TestSync(t *testing.T) {
 	dataProtectionHostMaterializedWithBackupSource := dataProtectionHostPendingWithBackupSource.DeepCopy()
 	dataProtectionHostMaterializedWithBackupSource.Spec.VolumeName = dataProtectionPopulatedPV.Name
 
+	waitingGuest := dataProtectionBackupPendingPvcWithVolumeName.DeepCopy()
+	waitingGuest.Status.Conditions = []corev1.PersistentVolumeClaimCondition{{
+		Type: externalPopulatorPopulateConditionType, Status: corev1.ConditionTrue,
+	}}
+	unboundPV := dataProtectionPopulatedPV.DeepCopy()
+	unboundPV.Status.Phase = ""
+	unrelatedPV := unboundPV.DeepCopy()
+	unrelatedPV.Spec.ClaimRef = &corev1.ObjectReference{Namespace: waitingGuest.Namespace, Name: "other-pvc"}
+
+	labeledGuest := waitingGuest.DeepCopy()
+	labeledGuest.Labels = map[string]string{"restore": "active"}
+	annotatedHost := dataProtectionHostPendingWithBackupSource.DeepCopy()
+	annotatedHost.Annotations["example.com/node"] = "node1"
+	boundGuest := dataProtectionBackupPendingPvcWithVolumeNameRebindBoundStatus.DeepCopy()
+	boundGuest.Status.Conditions = waitingGuest.Status.Conditions
+	boundGuest.Labels = labeledGuest.Labels
+	boundGuest.Annotations = map[string]string{"example.com/node": "node1"}
+	materializedHost := annotatedHost.DeepCopy()
+	materializedHost.Spec.VolumeName = dataProtectionPopulatedPV.Name
+	materializedHost.Labels[translate.HostLabel("restore")] = "active"
+
 	syncertesting.RunTestsWithContext(t, func(vConfig *config.VirtualClusterConfig, pClient *testingutil.FakeIndexClient, vClient *testingutil.FakeIndexClient) *synccontext.RegisterContext {
 		ctx := syncertesting.NewFakeRegisterContext(vConfig, pClient, vClient)
 		ctx.Config.Sync.ToHost.StorageClasses.Enabled = false
@@ -1539,6 +1560,79 @@ func TestSync(t *testing.T) {
 					dataProtectionNoDataRestoreProcessingPvcWithVolumeName.DeepCopy(),
 					dataProtectionNoDataRestoreProcessingPvcWithVolumeName.DeepCopy(),
 				))
+				assert.NilError(t, err)
+				assert.Check(t, result.IsZero())
+			},
+		},
+		{
+			Name:                 "Retry restore until rebound virtual PV becomes Bound",
+			InitialVirtualState:  []runtime.Object{labeledGuest, unboundPV, dataProtectionPopulateHelperPvc},
+			InitialPhysicalState: []runtime.Object{annotatedHost, dataProtectionHostPopulateHelperPvc, dataProtectionHostPVBoundToHelper},
+			ExpectedVirtualState: map[schema.GroupVersionKind][]runtime.Object{
+				corev1.SchemeGroupVersion.WithKind("PersistentVolumeClaim"): {boundGuest, dataProtectionPopulateHelperPvc},
+				corev1.SchemeGroupVersion.WithKind("PersistentVolume"):      {dataProtectionPopulatedPV},
+			},
+			ExpectedPhysicalState: map[schema.GroupVersionKind][]runtime.Object{
+				corev1.SchemeGroupVersion.WithKind("PersistentVolumeClaim"): {materializedHost, dataProtectionHostPopulateHelperPvc},
+				corev1.SchemeGroupVersion.WithKind("PersistentVolume"):      {dataProtectionHostPVBoundToTarget},
+			},
+			Sync: func(ctx *synccontext.RegisterContext) {
+				syncCtx, syncer := syncertesting.FakeStartSyncer(t, ctx, New)
+				s := syncer.(*persistentVolumeClaimSyncer)
+				s.useFakePersistentVolumes = true
+				result, err := s.Sync(syncCtx, synccontext.NewSyncEventWithOld(
+					dataProtectionHostPendingWithBackupSource.DeepCopy(), annotatedHost.DeepCopy(),
+					waitingGuest.DeepCopy(), labeledGuest.DeepCopy(),
+				))
+				assert.NilError(t, err)
+				assert.Check(t, result.RequeueAfter == 2*time.Second, result)
+
+				guest, host := &corev1.PersistentVolumeClaim{}, &corev1.PersistentVolumeClaim{}
+				assert.NilError(t, syncCtx.VirtualClient.Get(syncCtx, client.ObjectKeyFromObject(labeledGuest), guest))
+				assert.NilError(t, syncCtx.HostClient.Get(syncCtx, client.ObjectKeyFromObject(annotatedHost), host))
+				assert.DeepEqual(t, guest.Status, waitingGuest.Status)
+				assert.Equal(t, guest.Annotations["example.com/node"], "node1")
+				assert.Equal(t, host.Labels[translate.HostLabel("restore")], "active")
+				hostPV := &corev1.PersistentVolume{}
+				assert.NilError(t, syncCtx.HostClient.Get(syncCtx, client.ObjectKeyFromObject(dataProtectionHostPVBoundToHelper), hostPV))
+				assert.DeepEqual(t, hostPV.Spec.ClaimRef, dataProtectionHostPVBoundToHelper.Spec.ClaimRef)
+
+				pv := &corev1.PersistentVolume{}
+				assert.NilError(t, syncCtx.VirtualClient.Get(syncCtx, client.ObjectKeyFromObject(unboundPV), pv))
+				pv.Status.Phase = corev1.VolumeBound
+				assert.NilError(t, syncCtx.VirtualClient.Status().Update(syncCtx, pv))
+				result, err = s.Sync(syncCtx, synccontext.NewSyncEventWithOld(host.DeepCopy(), host, guest.DeepCopy(), guest))
+				assert.NilError(t, err)
+				assert.Check(t, result.IsZero())
+			},
+		},
+		{
+			Name:                 "Retry restore when virtual PV is missing without a helper",
+			InitialVirtualState:  []runtime.Object{waitingGuest},
+			InitialPhysicalState: []runtime.Object{dataProtectionHostPendingWithBackupSource},
+			ExpectedVirtualState: map[schema.GroupVersionKind][]runtime.Object{
+				corev1.SchemeGroupVersion.WithKind("PersistentVolumeClaim"): {waitingGuest},
+			},
+			Sync: func(ctx *synccontext.RegisterContext) {
+				syncCtx, syncer := syncertesting.FakeStartSyncer(t, ctx, New)
+				s := syncer.(*persistentVolumeClaimSyncer)
+				s.useFakePersistentVolumes = true
+				host := dataProtectionHostPendingWithBackupSource.DeepCopy()
+				result, err := s.Sync(syncCtx, synccontext.NewSyncEventWithOld(host.DeepCopy(), host, waitingGuest.DeepCopy(), waitingGuest.DeepCopy()))
+				assert.NilError(t, err)
+				assert.Check(t, result.RequeueAfter == 2*time.Second, result)
+			},
+		},
+		{
+			Name:                 "Skip unrelated virtual PV without retrying restore",
+			InitialVirtualState:  []runtime.Object{waitingGuest, unrelatedPV},
+			InitialPhysicalState: []runtime.Object{dataProtectionHostPendingWithBackupSource},
+			Sync: func(ctx *synccontext.RegisterContext) {
+				syncCtx, syncer := syncertesting.FakeStartSyncer(t, ctx, New)
+				s := syncer.(*persistentVolumeClaimSyncer)
+				s.useFakePersistentVolumes = true
+				host := dataProtectionHostPendingWithBackupSource.DeepCopy()
+				result, err := s.Sync(syncCtx, synccontext.NewSyncEventWithOld(host.DeepCopy(), host, waitingGuest.DeepCopy(), waitingGuest.DeepCopy()))
 				assert.NilError(t, err)
 				assert.Check(t, result.IsZero())
 			},

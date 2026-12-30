@@ -382,11 +382,11 @@ func (s *persistentVolumeClaimSyncer) Sync(ctx *synccontext.SyncContext, event *
 	s.translateUpdateBackwards(event.Host, event.Virtual)
 
 	// copy host status
-	vPV, preserveVirtualStatus, err := s.externalPopulatorPersistentVolume(ctx, event.Host, event.Virtual)
+	vPV, waitForVirtualPV, err := s.externalPopulatorPersistentVolume(ctx, event.Host, event.Virtual)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if preserveVirtualStatus {
+	if vPV != nil {
 		hostConverged, err := s.ensureExternalPopulatorHostMaterialization(ctx, event.Host, event.Virtual, vPV)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -399,6 +399,8 @@ func (s *persistentVolumeClaimSyncer) Sync(ctx *synccontext.SyncContext, event *
 			// pending so the real state stays visible and retry
 			result = ctrl.Result{RequeueAfter: 2 * time.Second}
 		}
+	} else if waitForVirtualPV {
+		result = ctrl.Result{RequeueAfter: 2 * time.Second}
 	} else {
 		preserveExternalPopulatorStatus, err := s.shouldPreserveExternalPopulatorVirtualStatus(ctx, event.Host, event.Virtual)
 		if err != nil {
@@ -783,6 +785,7 @@ func claimRefReferencesPersistentVolumeClaim(ref *corev1.ObjectReference, pvc *c
 	return ref.Namespace == pvc.Namespace && ref.Name == pvc.Name
 }
 
+// externalPopulatorPersistentVolume returns a ready PV or reports whether to retry while waiting for it.
 func (s *persistentVolumeClaimSyncer) externalPopulatorPersistentVolume(ctx *synccontext.SyncContext, pObj, vObj *corev1.PersistentVolumeClaim) (*corev1.PersistentVolume, bool, error) {
 	if !isExternalPopulatorPVC(vObj) || vObj.Spec.VolumeName == "" || !isHostPVCWaitingForVolume(pObj) {
 		return nil, false, nil
@@ -792,7 +795,8 @@ func (s *persistentVolumeClaimSyncer) externalPopulatorPersistentVolume(ctx *syn
 	err := ctx.VirtualClient.Get(ctx, types.NamespacedName{Name: vObj.Spec.VolumeName}, vPV)
 	if err != nil {
 		if kerrors.IsNotFound(err) {
-			return nil, false, nil
+			ctx.Log.Infof("wait for external populator virtual PV: guestPVC=%s/%s vPV=%s NotFound", vObj.Namespace, vObj.Name, vObj.Spec.VolumeName)
+			return nil, true, nil
 		}
 		return nil, false, err
 	}
@@ -808,10 +812,11 @@ func (s *persistentVolumeClaimSyncer) externalPopulatorPersistentVolume(ctx *syn
 		}
 	}
 	if !isVirtualPVCBound(vObj) && vPV.Status.Phase != corev1.VolumeBound {
-		return nil, false, nil
+		ctx.Log.Infof("wait for external populator virtual PV: guestPVC=%s/%s vPV=%s phase=%q", vObj.Namespace, vObj.Name, vPV.Name, vPV.Status.Phase)
+		return nil, true, nil
 	}
 
-	return vPV, true, nil
+	return vPV, false, nil
 }
 
 func (s *persistentVolumeClaimSyncer) shouldPreserveExternalPopulatorVirtualStatus(ctx *synccontext.SyncContext, pObj, vObj *corev1.PersistentVolumeClaim) (bool, error) {
